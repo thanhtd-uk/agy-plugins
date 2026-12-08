@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
+import { copyRuntimeFiles } from '../scripts/install.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -300,6 +303,8 @@ test('MCP integration: full lifecycle over stdio', async () => {
         'app_get_usage',
         'app_manage_job',
         'app_manage_session',
+        'app_check_update',
+        'app_apply_update',
       ]
     );
     assert.deepEqual(listRes.result.tools[0].inputSchema.properties.profile.enum, ['fast', 'deep']);
@@ -320,6 +325,8 @@ test('MCP integration: full lifecycle over stdio', async () => {
       'app_get_usage',
       'app_manage_job',
       'app_manage_session',
+      'app_check_update',
+      'app_apply_update',
     ]) {
       const appTool = listRes.result.tools.find((t) => t.name === appToolName);
       assert.deepEqual(appTool._meta.ui.visibility, ['app']);
@@ -334,6 +341,8 @@ test('MCP integration: full lifecycle over stdio', async () => {
     assert.equal(resRead.result.contents[0].mimeType, 'text/html;profile=mcp-app');
     assert.equal(resRead.result.contents[0]._meta.ui.prefersBorder, false);
     assert.match(resRead.result.contents[0].text, /<!DOCTYPE html>/i);
+    assert.match(resRead.result.contents[0].text, /btn-check-update/);
+    assert.equal(resRead.result.contents[0].text.includes('btn-notify-chat'), false);
 
     const batchRes = await client.requestBatch([
       { jsonrpc: '2.0', id: 901, method: 'ping', params: {} },
@@ -729,6 +738,15 @@ test('MCP integration: full lifecycle over stdio', async () => {
       assert.equal(recoverClean.data.recovered, 'clean');
     }
 
+    // 8f. v0.4.1 update status & unconfirmed apply guard
+    const stateCheck = await client.callTool('app_get_state', {});
+    assert.equal(stateCheck.isError, false);
+    assert.equal(stateCheck.data.update.running_version, '0.4.1');
+
+    const unconfirmedUpdate = await client.callTool('app_apply_update', { confirmed: false });
+    assert.equal(unconfirmedUpdate.isError, true);
+    assert.match(unconfirmedUpdate.data.error, /explicit confirmation/i);
+
     // 9. Verify no leaked temp output files
     const tmpFilesAfter = fs
       .readdirSync(os.tmpdir())
@@ -738,5 +756,131 @@ test('MCP integration: full lifecycle over stdio', async () => {
     await client.close();
     fs.rmSync(sandboxDir, { recursive: true, force: true });
     fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+function makeIntTarRecord(rawPath, contentBuf = Buffer.alloc(0)) {
+  const header = Buffer.alloc(512, 0);
+  const nameBytes = Buffer.from(rawPath, 'utf8');
+  if (nameBytes.length <= 100) {
+    nameBytes.copy(header, 0);
+  } else {
+    const slash = rawPath.lastIndexOf('/');
+    Buffer.from(rawPath.slice(slash + 1), 'utf8').subarray(0, 100).copy(header, 0);
+    Buffer.from(rawPath.slice(0, slash), 'utf8').subarray(0, 155).copy(header, 345);
+  }
+  Buffer.from('0000644\0', 'ascii').copy(header, 100);
+  Buffer.from('0000000\0', 'ascii').copy(header, 108);
+  Buffer.from('0000000\0', 'ascii').copy(header, 116);
+  Buffer.from(contentBuf.length.toString(8).padStart(11, '0') + '\0', 'ascii').copy(header, 124);
+  Buffer.from('00000000000\0', 'ascii').copy(header, 136);
+  Buffer.from('        ', 'ascii').copy(header, 148);
+  header[156] = 48;
+  Buffer.from('ustar\0', 'ascii').copy(header, 257);
+  Buffer.from('00', 'ascii').copy(header, 263);
+  let sum = 0;
+  for (let i = 0; i < 512; i += 1) sum += header[i];
+  Buffer.from(sum.toString(8).padStart(6, '0') + '\0 ', 'ascii').copy(header, 148);
+  const rem = contentBuf.length % 512;
+  return Buffer.concat([header, contentBuf, rem === 0 ? Buffer.alloc(0) : Buffer.alloc(512 - rem, 0)]);
+}
+
+function buildRuntimeTarGzFromDir(sourceCopyDir, prefix) {
+  const blocks = [];
+  function walk(dir, rel) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const nextRel = rel ? `${rel}/${entry.name}` : entry.name;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, nextRel);
+      } else {
+        blocks.push(makeIntTarRecord(`${prefix}/${nextRel}`, fs.readFileSync(full)));
+      }
+    }
+  }
+  walk(sourceCopyDir, '');
+  blocks.push(Buffer.alloc(1024, 0));
+  return zlib.gzipSync(Buffer.concat(blocks));
+}
+
+test('MCP integration: end-to-end app_check_update -> app_apply_update against loopback server', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cb-int-upd-'));
+  let server = null;
+  let client = null;
+  try {
+    const installedDir = path.join(tmpDir, 'installed-plugin');
+    const stagedNextDir = path.join(tmpDir, 'staged-next');
+    const workDir = path.join(tmpDir, 'work');
+    const stateDir = path.join(tmpDir, 'state');
+
+    copyRuntimeFiles(PLUGIN_ROOT, installedDir);
+    copyRuntimeFiles(PLUGIN_ROOT, stagedNextDir);
+
+    // Seed installed target as v0.4.0 and remote package as v0.4.2
+    const oldManifest = JSON.parse(fs.readFileSync(path.join(installedDir, 'plugin.json'), 'utf8'));
+    oldManifest.version = '0.4.0';
+    fs.writeFileSync(path.join(installedDir, 'plugin.json'), JSON.stringify(oldManifest, null, 2), 'utf8');
+
+    const newManifest = JSON.parse(fs.readFileSync(path.join(stagedNextDir, 'plugin.json'), 'utf8'));
+    newManifest.version = '0.4.2';
+    fs.writeFileSync(path.join(stagedNextDir, 'plugin.json'), JSON.stringify(newManifest, null, 2), 'utf8');
+
+    const tarballGz = buildRuntimeTarGzFromDir(stagedNextDir, 'agy-plugins-main/plugins/codex-bridge');
+
+    server = http.createServer((req, res) => {
+      if (req.url === '/plugin.json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ name: 'codex-bridge', version: '0.4.2' }));
+        return;
+      }
+      if (req.url === '/tarball.tar.gz') {
+        res.writeHead(200, { 'content-type': 'application/gzip' });
+        res.end(tarballGz);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+    client = new McpClient({
+      CODEX_BRIDGE_TEST_MODE: '1',
+      CODEX_BRIDGE_CONFIG_PATH: path.join(stateDir, 'config.json'),
+      CODEX_BRIDGE_STATE_PATH: path.join(stateDir, 'runtime-state.json'),
+      CODEX_BRIDGE_SESSION_STORE: path.join(stateDir, 'sessions.json'),
+      CODEX_BRIDGE_AUTH_VAULT: path.join(stateDir, 'vault'),
+      CODEX_HOME: path.join(stateDir, 'codex-home'),
+      CODEX_BRIDGE_UPDATE_TARGET: installedDir,
+      CODEX_BRIDGE_UPDATE_WORK_DIR: workDir,
+      CODEX_BRIDGE_UPDATE_MANIFEST_URL: `${baseUrl}/plugin.json`,
+      CODEX_BRIDGE_UPDATE_TARBALL_URL: `${baseUrl}/tarball.tar.gz`,
+    });
+
+    await client.request('initialize', { protocolVersion: '2025-11-25' });
+    const chk = await client.callTool('app_check_update', { force_refresh: true });
+    assert.equal(chk.isError, false);
+    assert.equal(chk.data.ok, true);
+    assert.equal(chk.data.disk_version, '0.4.0');
+    assert.equal(chk.data.latest_version, '0.4.2');
+    assert.equal(chk.data.update_available, true);
+
+    const appRes = await client.callTool('app_apply_update', {
+      confirmed: true,
+      expected_version: '0.4.2',
+    });
+    assert.equal(appRes.isError, false);
+    assert.equal(appRes.data.ok, true);
+    assert.equal(appRes.data.previous_version, '0.4.0');
+    assert.equal(appRes.data.updated_version, '0.4.2');
+    assert.equal(appRes.data.restart_required, true);
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(installedDir, 'plugin.json'), 'utf8')).version,
+      '0.4.2'
+    );
+  } finally {
+    if (client) await client.close();
+    if (server) await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

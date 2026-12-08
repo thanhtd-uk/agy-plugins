@@ -23,9 +23,10 @@ export const ORCHESTRATION_MODES = [
 export const UI_LANGUAGES = ['auto', 'vi', 'en'];
 export const INHERIT_SENTINEL = 'inherit';
 
-export const WORKFLOW_DESIGN_OPTIONS = ['agy', 'agy_plus_astra'];
+export const WORKFLOW_DESIGN_OPTIONS = ['auto', 'agy', 'agy_plus_astra'];
 export const WORKFLOW_CODE_OPTIONS = ['agy', 'split_sol', 'codex_offload'];
 export const WORKFLOW_VERIFY_OPTIONS = [
+  'auto',
   'tests_only',
   'tests_plus_review_fast',
   'tests_plus_review_deep',
@@ -33,18 +34,20 @@ export const WORKFLOW_VERIFY_OPTIONS = [
 
 export const MODE_DEFAULT_WORKFLOWS = {
   'agy-only': { design: 'agy', code: 'agy', verify: 'tests_only' },
-  peer: { design: 'agy_plus_astra', code: 'agy', verify: 'tests_plus_review_fast' },
+  peer: { design: 'auto', code: 'agy', verify: 'auto' },
   'codex-offload': { design: 'agy', code: 'codex_offload', verify: 'tests_plus_review_fast' },
   'review-only': { design: 'agy', code: 'agy', verify: 'tests_plus_review_fast' },
   'rescue-only': { design: 'agy', code: 'agy', verify: 'tests_only' },
 };
 
 export const PEER_FLOW_PRESETS = {
+  auto: { design: 'auto', code: 'agy', verify: 'auto' },
   '2a': { design: 'agy_plus_astra', code: 'agy', verify: 'tests_plus_review_deep' },
   '2b': { design: 'agy_plus_astra', code: 'split_sol', verify: 'tests_plus_review_deep' },
 };
 
 const DESIGN_LABELS = {
+  auto: 'Auto(AGY decides)',
   agy: 'AGY',
   agy_plus_astra: 'AGY+Astra(deep)',
 };
@@ -56,6 +59,7 @@ const CODE_LABELS = {
 };
 
 const VERIFY_LABELS = {
+  auto: 'Auto(AGY decides)',
   tests_only: 'Tests',
   tests_plus_review_fast: 'Tests+CodexReview(fast)',
   tests_plus_review_deep: 'Tests+CodexReview(deep)',
@@ -64,15 +68,15 @@ const VERIFY_LABELS = {
 /** Formats the 3-stage workflow flow into a concise 1-line prompt summary. */
 export function formatWorkflowLine(workflow) {
   const wf = workflow || MODE_DEFAULT_WORKFLOWS.peer;
-  const d = DESIGN_LABELS[wf.design] || DESIGN_LABELS.agy_plus_astra;
+  const d = DESIGN_LABELS[wf.design] || DESIGN_LABELS.auto;
   const c = CODE_LABELS[wf.code] || CODE_LABELS.agy;
-  const v = VERIFY_LABELS[wf.verify] || VERIFY_LABELS.tests_plus_review_fast;
+  const v = VERIFY_LABELS[wf.verify] || VERIFY_LABELS.auto;
   return `Flow: Design[${d}] -> Code[${c}] -> Verify[${v}]`;
 }
 
 export const MODE_SUMMARIES = {
   'agy-only': 'AGY works 100% solo; do not call Codex unless the user explicitly asks in that turn.',
-  peer: 'Balanced two-way peer workflow (fast for routine tasks/reviews, deep for architecture/hard bugs).',
+  peer: 'Natural peer mode: AGY decides when to call Codex (fast for routine reviews/subtasks, deep/Astra only for complex architecture or hard bugs).',
   'codex-offload': 'Delegate implementation, refactors, tests, and reviews to Codex; AGY plans, verifies tests, and checks git diff.',
   'review-only': 'AGY implements and tests; use Codex read-only codex_review after substantial changes.',
   'rescue-only': 'AGY works solo first; call Codex only after 2 failed build/test attempts or on a stubborn root cause.',

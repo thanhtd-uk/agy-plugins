@@ -254,6 +254,11 @@
       color: var(--fg-info);
       border-color: var(--ring);
     }
+    .btn.warn {
+      background: var(--bg-warn);
+      color: var(--fg-warn);
+      border-color: var(--fg-warn);
+    }
     .btn.danger {
       background: var(--bg-danger);
       color: var(--fg-danger);
@@ -343,6 +348,15 @@
     .account-card.active {
       border-color: var(--ring);
       background: var(--bg-info);
+    }
+    .panel-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--bd-2);
+      flex-wrap: wrap;
     }
     @media (max-width: 520px) {
       .flow-strip {

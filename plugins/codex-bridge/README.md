@@ -1,4 +1,4 @@
-# Codex Bridge (`codex-bridge` v0.4.0)
+# Codex Bridge (`codex-bridge` v0.4.1)
 
 Zero-runtime-dependency Local Stdio MCP Server & Control Panel (Node.js >= 20, pure ESM) pairing **Antigravity Orchestrator** with your local **Codex CLI** (`codex exec`, `codex exec resume`, `codex exec review`, and `codex app-server`).
 
@@ -8,9 +8,10 @@ Zero-runtime-dependency Local Stdio MCP Server & Control Panel (Node.js >= 20, p
 
 ## Features
 
-- **Interactive MCP App Panel (`open_codex_panel`)**: Open from Antigravity's side-pane `+` menu (`aux_pane`) or left sidebar (`global`) to monitor live 5h/weekly quota & read-only reset credits, configure orchestration mode & the **3-Stage Collaboration Flow** (`Design` → `Code` → `Verify`, including Peer `2a`/`2b` presets), manually switch signed-in Codex accounts via Auth Vault, pick models/efforts from `~/.codex/models_cache.json` (or `inherit` from `~/.codex/config.toml`), and manage background jobs & tracked sessions.
+- **Interactive MCP App Panel (`open_codex_panel`)**: Open from Antigravity's side-pane `+` menu (`aux_pane`) or left sidebar (`global`) to check & apply plugin updates in 1 click, monitor live 5h/weekly quota & read-only reset credits, configure orchestration mode & the **3-Stage Collaboration Flow** (`Design` → `Code` → `Verify`, including Peer `2a`/`2b` presets), manually switch signed-in Codex accounts via Auth Vault, pick models/efforts from `~/.codex/models_cache.json` (or `inherit` from `~/.codex/config.toml`), and manage background jobs & tracked sessions.
+- **In-Panel 1-Click Self-Update (`Check update` → `Update`)**: Checks GitHub (`thanhtd-uk/agy-plugins`) strictly over HTTPS allowlisted endpoints, stages and validates runtime files + ESM module syntax/import graphs without adding any `node_modules`, backs up changed files with journaled selective rollback on failure, keeps `~/.codex` and Auth Vault untouched, and prompts you to restart `codex-bridge_cli` / reload Antigravity once disk replacement finishes.
 - **Unified Seat Auth Vault (`~/.codex-auth-vault` + `seat-account.txt`)**: Keeps all sessions, memories, skills, and `config.toml` unified in `~/.codex` with **manual 1-click switching** gated by dry-run preview, fail-closed interactive Codex process detection, identity verification, and crash-safe journaling.
-- **5 Orchestration Modes (`peer`, `codex-offload`, `agy-only`, `review-only`, `rescue-only`) + 3-Stage Flow**: Persisted in `%LOCALAPPDATA%\codex-bridge\config.json` (or `~/.local/share/codex-bridge/config.json`) and synced on turn start via a lightweight `PreInvocation` hook (`hooks/sync-config.mjs`).
+- **5 Orchestration Modes (`peer` default, `agy-only`, `codex-offload`, `review-only`, `rescue-only`) + 3-Stage Flow**: Ships with **`peer` (`Peer Auto` — `Auto (AGY decides)`)** by default so Antigravity decides naturally when to consult Codex (with optional **Peer `2a`/`2b`** presets for strict Astra + deep review, and **`agy-only`** when you want 100% solo execution), persisted in `%LOCALAPPDATA%\codex-bridge\config.json` (or `~/.local/share/codex-bridge/config.json`) and synced on turn start via `PreInvocation` (`hooks/sync-config.mjs`).
 - **0ms Pre-flight Quota Guard & Account-Switch Detection**: Checks cached quota state and `auth.json` identity/fingerprint without adding startup latency; preserves latches across same-account JWT refreshes and restores per-account cached quota on switch.
 - **Two-tier model profiles (`fast` / `deep`)**:
   - `profile: "fast"` *(default)* → `gpt-6.2-sol` (`reasoning_effort: "high"`).
@@ -49,7 +50,10 @@ npm --prefix plugins/codex-bridge run doctor
 
 Then reload Antigravity or start a new conversation so the plugin's MCP server, `PreInvocation` hook, rules, and all 5 bundled slash skills (`/codex-mode`, `/codex-account`, `/codex-offload`, `/codex-deep`, `/codex-off`) are loaded. Open the Control Panel anytime via `/codex-mode panel`, Antigravity's side-pane `+` menu, or the left sidebar.
 
-## Upgrading from Earlier Versions (v0.1 / v0.2 / v0.3 → v0.4.0)
+## Upgrading from Earlier Versions (v0.1 / v0.2 / v0.3 / v0.4.0 → v0.4.1)
+
+- **If you already installed v0.4.1+**: Open `/codex-mode panel` and click **Check update** in the panel header → **Update** → **Confirm Update**, then restart `codex-bridge_cli` or reload Antigravity.
+- **Upgrading from v0.1 – v0.4.0 via Git**:
 
 ```powershell
 git pull origin main
@@ -62,7 +66,7 @@ npm --prefix plugins/codex-bridge run doctor
    - Your existing `~/.codex/` data (sessions, memories, skills, `config.toml`), tracked sessions, and `CODEX_BRIDGE_*` environment variables continue working without manual migration.
    - `codex_exec` still defaults to `read-only` mode, and zero runtime `node_modules` are copied into the installed plugin directory.
 3. **What's new since v0.2**:
-   - **MCP App Control Panel (`open_codex_panel`)**: live 5h/weekly quota & read-only reset credits, 5 orchestration modes + Visual 3-Stage Collaboration Flow (`Design` → `Code` → `Verify`, Peer `2a`/`2b`), collapsible Codex Accounts switcher, and job/session management.
+   - **MCP App Control Panel (`open_codex_panel`)**: in-panel **Check & 1-Click Self-Update**, live 5h/weekly quota & read-only reset credits, 5 orchestration modes (`Peer Auto` default + `Peer 2a`/`2b` presets) + Visual 3-Stage Collaboration Flow (`Design` → `Code` → `Verify`), collapsible Codex Accounts switcher, visible footer **Reset Defaults** (with auto-save), and job/session management.
    - **0ms Pre-flight Quota Guard & Safe Auth Vault**: instant cached quota + identity checks with `PreInvocation` turn-start state injection and crash-safe manual 1-click account switching.
 
 ## Multi-Account Auth Vault Setup (Optional)
@@ -123,7 +127,7 @@ npm run build:ui
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `CODEX_BRIDGE_AUTH_VAULT` | `~/.codex-auth-vault` | Cross-platform Auth Vault directory storing `auth.<slot>.json` files. |
-| `CODEX_BRIDGE_CONFIG_PATH` | `%LOCALAPPDATA%\codex-bridge\config.json` | Persistent v0.4.0 orchestrator settings file. |
+| `CODEX_BRIDGE_CONFIG_PATH` | `%LOCALAPPDATA%\codex-bridge\config.json` | Persistent orchestrator settings file. |
 | `CODEX_BRIDGE_STATE_PATH` | `%LOCALAPPDATA%\codex-bridge\runtime-state.json` | Persistent quota latch, auth fingerprint, and cached usage snapshot. |
 | `CODEX_BRIDGE_UI_HTML` | `ui/dist/panel.html` | Optional dev override path for live-reloading the MCP App HTML bundle. |
 | `CODEX_BRIDGE_DEFAULT_PROFILE` | `fast` | Default tier when `profile` and `model` are omitted (`fast` or `deep`). |

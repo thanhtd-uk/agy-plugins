@@ -6,9 +6,9 @@ import {
 
 type Lang = 'en' | 'vi';
 type ModeId = 'agy-only' | 'peer' | 'codex-offload' | 'review-only' | 'rescue-only';
-type FlowDesign = 'agy' | 'agy_plus_astra';
+type FlowDesign = 'auto' | 'agy' | 'agy_plus_astra';
 type FlowCode = 'agy' | 'split_sol' | 'codex_offload';
-type FlowVerify = 'tests_only' | 'tests_plus_review_fast' | 'tests_plus_review_deep';
+type FlowVerify = 'auto' | 'tests_only' | 'tests_plus_review_fast' | 'tests_plus_review_deep';
 
 interface AccountSlot {
   slot: string;
@@ -50,6 +50,19 @@ interface DryRunPreview {
   scan_error: string | null;
   warnings: string[];
   plan_summary: string;
+}
+
+interface UpdateStatus {
+  running_version: string;
+  disk_version: string | null;
+  restart_required: boolean;
+  can_self_update: boolean;
+  source_checkout_blocked: boolean;
+  repo_url: string;
+  checked_at_ms: number | null;
+  latest_version: string | null;
+  update_available: boolean;
+  last_error: string | null;
 }
 
 interface UsageWindow {
@@ -118,6 +131,7 @@ interface PanelState {
   had_quota_latch: boolean;
   quota_guard: { blocked: boolean; quotaState: 'ok' | 'warn' | 'limited'; warning: string | null };
   accounts?: VaultStatus;
+  update?: UpdateStatus;
   jobs: Array<{
     job_id: string;
     status: string;
@@ -170,6 +184,7 @@ const I18N: Record<Lang, Record<string, string>> = {
     language: 'UI Language',
     resetDefaults: 'Reset Defaults',
     confirmReset: 'Confirm Reset?',
+    autoSaveHint: 'Changes save automatically',
     jobsSessionsTitle: 'Active Jobs & Tracked Sessions',
     jobs: 'Jobs',
     sessions: 'Sessions',
@@ -182,9 +197,18 @@ const I18N: Record<Lang, Record<string, string>> = {
     keep: 'Keep',
     saving: 'Saving...',
     saved: 'Saved',
-    notifyChat: 'Apply & Mention in Chat',
+    checkUpdate: 'Check update',
+    checkingUpdate: 'Checking...',
+    upToDate: 'Up to date',
+    updateAvailableBanner: 'New Codex Bridge update available',
+    updateBtn: 'Update',
+    confirmUpdateBtn: 'Confirm Update',
+    updatingBtn: 'Updating...',
+    updateConfirmHint: 'Download and replace plugin runtime files from GitHub? Existing ~/.codex and vault data are untouched.',
+    updateRestartBanner: 'Updated cleanly on disk. Restart codex-bridge_cli MCP server or reload Antigravity to activate',
+    updateSourceBlocked: 'Source checkout detected — run git pull + install:plugin to update.',
     modeDesc_agy_only: 'AGY works 100% solo unless explicitly asked in that turn.',
-    modeDesc_peer: 'Balanced two-way peer: fast for routine work, deep for architecture & hard bugs.',
+    modeDesc_peer: '(Default) Natural two-way peer: AGY decides when to call Codex (use Peer 2a/2b presets to enforce Astra deep checks).',
     modeDesc_codex_offload: 'Maximize Codex delegation for coding/tests/reviews to save Gemini quota.',
     modeDesc_review_only: 'AGY writes code & tests; Codex only runs read-only codex_review.',
     modeDesc_rescue_only: 'AGY leads; call Codex only after 2 failed build/test attempts or stubborn bugs.',
@@ -192,14 +216,17 @@ const I18N: Record<Lang, Record<string, string>> = {
     flowDesign: '1. Design',
     flowCode: '2. Code',
     flowVerify: '3. Verify',
+    flowDesignAuto: 'Auto (AGY decides)',
     flowDesignAgy: 'AGY only',
     flowDesignAstra: 'AGY + Astra (deep)',
     flowCodeAgy: 'AGY only',
     flowCodeSplit: 'AGY + Sol (fast) split',
     flowCodeOffload: 'Codex Offload',
+    flowVerifyAuto: 'Auto (AGY decides)',
     flowVerifyTests: 'Tests only',
     flowVerifyFast: 'Tests + Review (fast)',
     flowVerifyDeep: 'Tests + Review (deep)',
+    peerAuto: 'Peer Auto',
     peer2a: 'Peer 2a (AGY codes)',
     peer2b: 'Peer 2b (Split Sol)',
     accountsTitle: 'Codex Accounts (Manual 1-Click Switch)',
@@ -245,6 +272,7 @@ const I18N: Record<Lang, Record<string, string>> = {
     language: 'Ngôn ngữ UI',
     resetDefaults: 'Khôi phục mặc định',
     confirmReset: 'Xác nhận khôi phục?',
+    autoSaveHint: 'Mọi chỉnh sửa tự lưu ngay',
     jobsSessionsTitle: 'Jobs & Sessions đang theo dõi',
     jobs: 'Jobs',
     sessions: 'Sessions',
@@ -257,9 +285,18 @@ const I18N: Record<Lang, Record<string, string>> = {
     keep: 'Giữ lại',
     saving: 'Đang lưu...',
     saved: 'Đã lưu',
-    notifyChat: 'Báo mode mới vào Chat',
+    checkUpdate: 'Kiểm tra update',
+    checkingUpdate: 'Đang kiểm tra...',
+    upToDate: 'Đã mới nhất',
+    updateAvailableBanner: 'Đã có bản Codex Bridge mới',
+    updateBtn: 'Cập nhật',
+    confirmUpdateBtn: 'Xác nhận cập nhật',
+    updatingBtn: 'Đang cập nhật...',
+    updateConfirmHint: 'Tải và cập nhật runtime plugin từ GitHub? Toàn bộ dữ liệu ~/.codex và Auth Vault giữ nguyên.',
+    updateRestartBanner: 'Đã cập nhật xong trên ổ đĩa. Hãy khởi động lại MCP server codex-bridge_cli hoặc Reload Antigravity để dùng bản mới',
+    updateSourceBlocked: 'Đang chạy từ thư mục nguồn git — hãy cập nhật bằng git pull + install:plugin.',
     modeDesc_agy_only: 'AGY tự làm 100%, không gọi Codex trừ khi bạn yêu cầu trực tiếp trong lượt đó.',
-    modeDesc_peer: 'Phối hợp hai chiều cân bằng: fast cho tác vụ thường, deep cho kiến trúc/bug khó.',
+    modeDesc_peer: '(Mặc định) Phối hợp tự nhiên: AGY tự quyết lúc nào cần gọi Codex (bấm Peer 2a/2b nếu muốn ép luôn gọi Astra).',
     modeDesc_codex_offload: 'Đẩy tối đa code/refactor/test/review sang Codex để tiết kiệm quota Gemini.',
     modeDesc_review_only: 'AGY tự code & test; Codex chỉ chạy codex_review read-only.',
     modeDesc_rescue_only: 'AGY làm trước; chỉ gọi Codex khi build/test lỗi liên tiếp 2 lần hoặc kẹt root cause.',
@@ -267,14 +304,17 @@ const I18N: Record<Lang, Record<string, string>> = {
     flowDesign: '1. Thiết kế',
     flowCode: '2. Code',
     flowVerify: '3. Kiểm chứng',
+    flowDesignAuto: 'Tự động (AGY tự quyết)',
     flowDesignAgy: 'Chỉ AGY',
     flowDesignAstra: 'AGY + Astra (deep)',
     flowCodeAgy: 'AGY tự code',
     flowCodeSplit: 'Chia module Sol (fast)',
     flowCodeOffload: 'Đẩy Codex Offload',
+    flowVerifyAuto: 'Tự động (AGY tự quyết)',
     flowVerifyTests: 'Chỉ chạy Test',
     flowVerifyFast: 'Test + Review (fast)',
     flowVerifyDeep: 'Test + Review (deep)',
+    peerAuto: 'Peer Tự quyết',
     peer2a: 'Peer 2a (AGY code)',
     peer2b: 'Peer 2b (Chia Sol)',
     accountsTitle: 'Tài khoản Codex (Đổi thủ công 1-Click)',
@@ -301,7 +341,7 @@ const MODE_LABELS: Record<ModeId, string> = {
   'rescue-only': 'Rescue Only',
 };
 
-const app = new App({ name: 'Codex Bridge', version: '0.3.0' }, {});
+const app = new App({ name: 'Codex Bridge', version: '0.4.1' }, {});
 let state: PanelState | null = null;
 let loadingUsage = false;
 let usageError: string | null = null;
@@ -313,6 +353,12 @@ let dryRunPreview: DryRunPreview | null = null;
 let accountBusy = false;
 let accountError: string | null = null;
 let accountsExpanded = false;
+let updateCheckBusy = false;
+let updateBusy = false;
+let updateConfirmPending = false;
+let updateError: string | null = null;
+let updateNote: string | null = null;
+let updateCheckTriggeredOnMount = false;
 
 function parseToolPayload(result: { content?: Array<{ type: string; text?: string }>; structuredContent?: unknown }): any {
   if (result?.structuredContent && typeof result.structuredContent === 'object') {
@@ -432,6 +478,117 @@ async function reloadFullState() {
   } catch {
     // ignore
   }
+}
+
+async function checkUpdates(forceRefresh: boolean) {
+  updateCheckBusy = true;
+  if (forceRefresh) {
+    updateError = null;
+    updateNote = null;
+  }
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'app_check_update',
+      arguments: { force_refresh: forceRefresh },
+    });
+    const parsed = parseToolPayload(res as any);
+    if ((res as any)?.isError || parsed?.error) {
+      throw new Error(parsed?.error || 'Update check failed.');
+    }
+    if (parsed?.state) {
+      state = parsed.state as PanelState;
+    }
+    if (parsed?.ok === false && parsed?.error && forceRefresh) {
+      updateError = parsed.error;
+    } else if (
+      forceRefresh &&
+      parsed?.ok &&
+      !parsed?.update_available &&
+      !parsed?.restart_required
+    ) {
+      updateNote = `${t('upToDate')} (v${parsed.disk_version || state?.version || ''})`;
+    }
+  } catch (err) {
+    if (forceRefresh) {
+      updateError = err instanceof Error ? err.message : String(err);
+    }
+  } finally {
+    updateCheckBusy = false;
+    render();
+  }
+}
+
+async function applyPluginUpdate() {
+  if (!state?.update?.latest_version) return;
+  updateBusy = true;
+  updateError = null;
+  updateNote = null;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'app_apply_update',
+      arguments: {
+        confirmed: true,
+        expected_version: state.update.latest_version,
+      },
+    });
+    const parsed = parseToolPayload(res as any);
+    if ((res as any)?.isError || parsed?.error || parsed?.ok === false) {
+      throw new Error(parsed?.error || 'Failed to apply plugin update.');
+    }
+    if (parsed?.state) {
+      state = parsed.state as PanelState;
+    } else if (state?.update && parsed?.updated_version) {
+      state.update = {
+        ...state.update,
+        disk_version: parsed.updated_version,
+        restart_required: true,
+        update_available: false,
+      };
+    }
+    updateConfirmPending = false;
+  } catch (err) {
+    updateConfirmPending = false;
+    updateError = err instanceof Error ? err.message : String(err);
+  } finally {
+    updateBusy = false;
+    render();
+  }
+}
+
+function renderUpdateBanner(): string {
+  const upd = state?.update;
+  if (!upd) return '';
+  if (upd.restart_required && upd.disk_version) {
+    return `<div class="banner success">${escapeHtml(t('updateRestartBanner'))}: <strong>v${escapeHtml(upd.disk_version)}</strong></div>`;
+  }
+  if (!upd.update_available || !upd.latest_version) return '';
+  const fromVer = upd.disk_version || state?.version || '?';
+  const toVer = upd.latest_version;
+  return `
+    <div class="banner info">
+      <div class="row-between">
+        <span>${escapeHtml(t('updateAvailableBanner'))}: <strong>v${escapeHtml(fromVer)} → v${escapeHtml(toVer)}</strong></span>
+        ${
+          !upd.source_checkout_blocked && !updateConfirmPending
+            ? `<button class="btn primary" id="btn-start-update" ${updateBusy ? 'disabled' : ''}>${escapeHtml(t('updateBtn'))} v${escapeHtml(toVer)}</button>`
+            : ''
+        }
+      </div>
+      ${
+        upd.source_checkout_blocked
+          ? `<div class="muted" style="margin-top:4px">${escapeHtml(t('updateSourceBlocked'))}</div>`
+          : updateConfirmPending
+            ? `<div class="muted" style="margin-top:4px">${escapeHtml(t('updateConfirmHint'))}</div>
+               <div class="actions" style="margin-top:6px">
+                 <button class="btn primary" id="btn-confirm-update" ${updateBusy ? 'disabled' : ''}>${escapeHtml(updateBusy ? t('updatingBtn') : t('confirmUpdateBtn'))}</button>
+                 <button class="btn" id="btn-cancel-update" ${updateBusy ? 'disabled' : ''}>${escapeHtml(t('cancel'))}</button>
+               </div>`
+            : ''
+      }
+    </div>
+  `;
 }
 
 function renderQuotaBox(label: string, win: UsageWindow | null, warnPct: number, minPct: number): string {
@@ -642,25 +799,30 @@ function render() {
         ? 'warn'
         : 'ok';
   const modeKey = `modeDesc_${state.config.mode.replace(/-/g, '_')}`;
-  const canMessage = Boolean(app.getHostCapabilities()?.message);
   const tomlDefaults = state.catalog?.toml_defaults;
+  const upd = state.update;
+  const hasNewUpdate = Boolean(upd?.update_available && upd?.latest_version && !upd?.restart_required);
 
   root.innerHTML = `
     <div class="header">
       <div class="brand">
         <span>Codex Bridge</span>
+        <span class="pill">v${escapeHtml(state.version)}</span>
         <span class="pill ${guardCls}">${escapeHtml(state.quota_guard?.quotaState || 'ok')}</span>
         ${snap?.plan_type ? `<span class="pill">${escapeHtml(snap.plan_type)}</span>` : ''}
+        ${hasNewUpdate ? `<span class="pill info">v${escapeHtml(upd!.latest_version!)}!</span>` : ''}
       </div>
       <div class="actions">
         ${saveBadge ? `<span class="save-status">${escapeHtml(saveBadge)}</span>` : ''}
-        ${
-          canMessage
-            ? `<button class="btn" id="btn-notify-chat">${escapeHtml(t('notifyChat'))}</button>`
-            : ''
-        }
+        ${updateNote ? `<span class="save-status">${escapeHtml(updateNote)}</span>` : ''}
+        <button class="btn" id="btn-check-update" ${updateCheckBusy || updateBusy ? 'disabled' : ''}>
+          ${escapeHtml(updateCheckBusy ? t('checkingUpdate') : t('checkUpdate'))}
+        </button>
       </div>
     </div>
+
+    ${renderUpdateBanner()}
+    ${updateError ? `<div class="banner warn">${escapeHtml(updateError)}</div>` : ''}
 
     ${
       state.auth_switched
@@ -715,10 +877,23 @@ function render() {
         <span class="card-title">${escapeHtml(t('modeTitle'))}</span>
         ${
           state.config.mode === 'peer' && state.config.workflow
-            ? `<div class="actions">
-                 <button class="btn ${state.config.workflow.code === 'agy' ? 'primary' : ''}" id="btn-peer-2a">${escapeHtml(t('peer2a'))}</button>
-                 <button class="btn ${state.config.workflow.code === 'split_sol' ? 'primary' : ''}" id="btn-peer-2b">${escapeHtml(t('peer2b'))}</button>
-               </div>`
+            ? (() => {
+                const wf = state.config.workflow;
+                const isAuto = wf.design === 'auto' && wf.code === 'agy' && wf.verify === 'auto';
+                const is2a =
+                  wf.design === 'agy_plus_astra' &&
+                  wf.code === 'agy' &&
+                  wf.verify === 'tests_plus_review_deep';
+                const is2b =
+                  wf.design === 'agy_plus_astra' &&
+                  wf.code === 'split_sol' &&
+                  wf.verify === 'tests_plus_review_deep';
+                return `<div class="actions">
+                  <button class="btn ${isAuto ? 'primary' : ''}" id="btn-peer-auto">${escapeHtml(t('peerAuto'))}</button>
+                  <button class="btn ${is2a ? 'primary' : ''}" id="btn-peer-2a">${escapeHtml(t('peer2a'))}</button>
+                  <button class="btn ${is2b ? 'primary' : ''}" id="btn-peer-2b">${escapeHtml(t('peer2b'))}</button>
+                </div>`;
+              })()
             : ''
         }
       </div>
@@ -737,6 +912,7 @@ function render() {
                <div class="field">
                  <label>${escapeHtml(t('flowDesign'))}</label>
                  <select id="sel-wf-design">
+                   <option value="auto" ${state.config.workflow.design === 'auto' ? 'selected' : ''}>${escapeHtml(t('flowDesignAuto'))}</option>
                    <option value="agy" ${state.config.workflow.design === 'agy' ? 'selected' : ''}>${escapeHtml(t('flowDesignAgy'))}</option>
                    <option value="agy_plus_astra" ${state.config.workflow.design === 'agy_plus_astra' ? 'selected' : ''}>${escapeHtml(t('flowDesignAstra'))}</option>
                  </select>
@@ -754,6 +930,7 @@ function render() {
                <div class="field">
                  <label>${escapeHtml(t('flowVerify'))}</label>
                  <select id="sel-wf-verify">
+                   <option value="auto" ${state.config.workflow.verify === 'auto' ? 'selected' : ''}>${escapeHtml(t('flowVerifyAuto'))}</option>
                    <option value="tests_only" ${state.config.workflow.verify === 'tests_only' ? 'selected' : ''}>${escapeHtml(t('flowVerifyTests'))}</option>
                    <option value="tests_plus_review_fast" ${state.config.workflow.verify === 'tests_plus_review_fast' ? 'selected' : ''}>${escapeHtml(t('flowVerifyFast'))}</option>
                    <option value="tests_plus_review_deep" ${state.config.workflow.verify === 'tests_plus_review_deep' ? 'selected' : ''}>${escapeHtml(t('flowVerifyDeep'))}</option>
@@ -809,17 +986,6 @@ function render() {
             <option value="vi" ${state.config.ui.language === 'vi' ? 'selected' : ''}>Tiếng Việt</option>
             <option value="en" ${state.config.ui.language === 'en' ? 'selected' : ''}>English</option>
           </select>
-        </div>
-      </div>
-      <div class="row-between" style="margin-top:6px">
-        <span></span>
-        <div class="actions">
-          ${
-            confirmResetArmed
-              ? `<button class="btn danger" id="btn-confirm-reset">${escapeHtml(t('confirmReset'))}</button>
-                 <button class="btn" id="btn-cancel-reset">${escapeHtml(t('keep'))}</button>`
-              : `<button class="btn" id="btn-arm-reset">${escapeHtml(t('resetDefaults'))}</button>`
-          }
         </div>
       </div>
     </details>
@@ -879,27 +1045,43 @@ function render() {
               .join('')
       }
     </details>
+
+    <div class="panel-footer">
+      <span class="muted">${escapeHtml(t('autoSaveHint'))}</span>
+      <div class="actions">
+        ${
+          confirmResetArmed
+            ? `<button class="btn danger" id="btn-confirm-reset">${escapeHtml(t('confirmReset'))}</button>
+               <button class="btn" id="btn-cancel-reset">${escapeHtml(t('keep'))}</button>`
+            : `<button class="btn warn" id="btn-arm-reset">${escapeHtml(t('resetDefaults'))}</button>`
+        }
+      </div>
+    </div>
   `;
 
   bindHandlers(root);
 }
 
 function bindHandlers(root: HTMLElement) {
-  root.querySelector('#btn-refresh-usage')?.addEventListener('click', () => {
-    void refreshUsage(true);
+  root.querySelector('#btn-check-update')?.addEventListener('click', () => {
+    void checkUpdates(true);
+  });
+  root.querySelector('#btn-start-update')?.addEventListener('click', () => {
+    updateConfirmPending = true;
+    updateError = null;
+    render();
+  });
+  root.querySelector('#btn-cancel-update')?.addEventListener('click', () => {
+    updateConfirmPending = false;
+    updateError = null;
+    render();
+  });
+  root.querySelector('#btn-confirm-update')?.addEventListener('click', () => {
+    void applyPluginUpdate();
   });
 
-  root.querySelector('#btn-notify-chat')?.addEventListener('click', async () => {
-    if (!state) return;
-    await app.sendMessage({
-      role: 'user',
-      content: [
-        {
-          type: 'text',
-          text: `Use codex-bridge mode="${state.config.mode}" (default_profile="${state.config.default_profile}") for subsequent steps.`,
-        },
-      ],
-    });
+  root.querySelector('#btn-refresh-usage')?.addEventListener('click', () => {
+    void refreshUsage(true);
   });
 
   root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
@@ -909,6 +1091,12 @@ function bindHandlers(root: HTMLElement) {
     });
   });
 
+  root.querySelector('#btn-peer-auto')?.addEventListener('click', () => {
+    void savePatch({
+      mode: 'peer',
+      workflow: { design: 'auto', code: 'agy', verify: 'auto' },
+    });
+  });
   root.querySelector('#btn-peer-2a')?.addEventListener('click', () => {
     void savePatch({
       mode: 'peer',
@@ -1163,6 +1351,10 @@ app.ontoolresult = (result) => {
     if (!state.runtime_state?.quota_snapshot) {
       void refreshUsage(false);
     }
+    if (!updateCheckTriggeredOnMount && !state.update?.restart_required) {
+      updateCheckTriggeredOnMount = true;
+      void checkUpdates(false);
+    }
   }
 };
 
@@ -1179,6 +1371,10 @@ async function init() {
   }
   if (state && !state.runtime_state?.quota_snapshot) {
     void refreshUsage(false);
+  }
+  if (state && !updateCheckTriggeredOnMount && !state.update?.restart_required) {
+    updateCheckTriggeredOnMount = true;
+    void checkUpdates(false);
   }
 }
 

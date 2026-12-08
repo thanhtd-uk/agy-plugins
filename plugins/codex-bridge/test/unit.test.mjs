@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import {
   buildCodexExecArgs,
   buildCodexReviewInvocation,
@@ -63,6 +65,16 @@ import {
   syncAuthFingerprint,
   writeRuntimeState,
 } from '../src/runtime-state.mjs';
+import {
+  applyUpdate,
+  checkForUpdates,
+  compareSemver,
+  extractPluginFromTarGz,
+  getUpdateStatus,
+  inspectUpdateTarget,
+  resetUpdateCache,
+  validateStagedPlugin,
+} from '../src/self-updater.mjs';
 import { SessionStore } from '../src/session-store.mjs';
 import { validateCwd, validateExecInput, validateReviewInput } from '../src/validation.mjs';
 import { cmdUninstall, copyRuntimeFiles, isBlockingFinding, validateInstallTarget } from '../scripts/install.mjs';
@@ -2871,7 +2883,12 @@ test('v0.4 workflow presets, Peer 2a/2b, formatWorkflowLine, and PreInvocation F
     };
 
     const def = loadOrchestratorConfig(env).config;
-    assert.deepEqual(def.workflow, MODE_DEFAULT_WORKFLOWS.peer);
+    assert.equal(def.mode, 'peer');
+    assert.deepEqual(def.workflow, { design: 'auto', code: 'agy', verify: 'auto' });
+    assert.match(formatWorkflowLine(def.workflow), /Design\[Auto\(AGY decides\)\].*Verify\[Auto\(AGY decides\)\]/);
+
+    const agySoloCfg = saveOrchestratorConfig({ mode: 'agy-only' }, env);
+    assert.deepEqual(agySoloCfg.workflow, MODE_DEFAULT_WORKFLOWS['agy-only']);
 
     const offloadCfg = saveOrchestratorConfig({ mode: 'codex-offload' }, env);
     assert.deepEqual(offloadCfg.workflow, MODE_DEFAULT_WORKFLOWS['codex-offload']);
@@ -3241,6 +3258,455 @@ test('v0.4 codex-usage preserves same-account JWT refresh latch, discards mid-pr
     assert.equal(unwritableSync.state.auth_fingerprint, 'missing');
   } finally {
     invalidateUsageCache();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function buildTarRecord(rawPath, contentBuf = Buffer.alloc(0), typeflag = '0') {
+  const header = Buffer.alloc(512, 0);
+  const nameBytes = Buffer.from(rawPath, 'utf8');
+  if (nameBytes.length <= 100) {
+    nameBytes.copy(header, 0);
+  } else {
+    const slash = rawPath.lastIndexOf('/');
+    const prefix = slash > 0 ? rawPath.slice(0, slash) : '';
+    const base = slash > 0 ? rawPath.slice(slash + 1) : rawPath;
+    Buffer.from(base, 'utf8').subarray(0, 100).copy(header, 0);
+    Buffer.from(prefix, 'utf8').subarray(0, 155).copy(header, 345);
+  }
+  Buffer.from('0000644\0', 'ascii').copy(header, 100);
+  Buffer.from('0000000\0', 'ascii').copy(header, 108);
+  Buffer.from('0000000\0', 'ascii').copy(header, 116);
+  const sizeOct = contentBuf.length.toString(8).padStart(11, '0') + '\0';
+  Buffer.from(sizeOct, 'ascii').copy(header, 124);
+  Buffer.from('00000000000\0', 'ascii').copy(header, 136);
+  Buffer.from('        ', 'ascii').copy(header, 148);
+  header[156] = typeflag.charCodeAt(0);
+  Buffer.from('ustar\0', 'ascii').copy(header, 257);
+  Buffer.from('00', 'ascii').copy(header, 263);
+
+  let sum = 0;
+  for (let i = 0; i < 512; i += 1) sum += header[i];
+  const chk = sum.toString(8).padStart(6, '0') + '\0 ';
+  Buffer.from(chk, 'ascii').copy(header, 148);
+
+  const rem = contentBuf.length % 512;
+  const pad = rem === 0 ? Buffer.alloc(0) : Buffer.alloc(512 - rem, 0);
+  return Buffer.concat([header, contentBuf, pad]);
+}
+
+function buildPaxRecord(key, value) {
+  const suffix = ` ${key}=${value}\n`;
+  let len = Buffer.byteLength(suffix, 'utf8') + String(suffix.length).length;
+  while (true) {
+    const line = `${len}${suffix}`;
+    const byteLen = Buffer.byteLength(line, 'utf8');
+    if (byteLen === len) return Buffer.from(line, 'utf8');
+    len = byteLen;
+  }
+}
+
+function makeFakePluginTarGz(version = '0.4.2', extraFiles = {}) {
+  const commitSha = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2';
+  const rootPrefix = 'agy-plugins-main';
+  const pluginBase = `${rootPrefix}/plugins/codex-bridge`;
+  const files = {
+    'plugin.json': JSON.stringify({ name: 'codex-bridge', version }, null, 2),
+    'mcp_config.json': JSON.stringify({ mcpServers: { cli: { command: 'node', args: ['src/mcp-server.mjs'] } } }),
+    'package.json': JSON.stringify({ name: 'codex-bridge', version }),
+    'README.md': `# Codex Bridge ${version}\n`,
+    'assets/logo.png': Buffer.from('fake-png-bytes'),
+    'hooks.json': JSON.stringify({ 'codex-bridge-sync': { enabled: true, PreInvocation: [] } }),
+    'hooks/sync-config.mjs': 'export {};\n',
+    'src/mcp-server.mjs': `// v${version}\n`,
+    'rules/AGENTS.md': '# Short Rule\n',
+    'ui/dist/panel.html': `<!DOCTYPE html><html><body>v${version}</body></html>`,
+    'skills/codex-offload/SKILL.md': '# s1\n',
+    'skills/codex-off/SKILL.md': '# s2\n',
+    'skills/codex-deep/SKILL.md': '# s3\n',
+    'skills/codex-mode/SKILL.md': '# s4\n',
+    'skills/codex-account/SKILL.md': '# s5\n',
+    ...extraFiles,
+  };
+  const blocks = [
+    buildTarRecord('pax_global_header', buildPaxRecord('comment', commitSha), 'g'),
+    buildTarRecord(`${rootPrefix}/README.md`, Buffer.from('root'), '0'),
+    buildTarRecord(`${pluginBase}/test/ignored.test.mjs`, Buffer.from('ignored test'), '0'),
+    buildTarRecord(`${pluginBase}/scripts/ignored.mjs`, Buffer.from('ignored script'), '0'),
+    buildTarRecord(`${pluginBase}/ui/src/ignored.ts`, Buffer.from('ignored ui src'), '0'),
+  ];
+  for (const [rel, body] of Object.entries(files)) {
+    const full = `${pluginBase}/${rel}`;
+    const buf = Buffer.isBuffer(body) ? body : Buffer.from(body, 'utf8');
+    if (Buffer.byteLength(full, 'utf8') > 95) {
+      blocks.push(buildTarRecord('PaxHeaders.0/file', buildPaxRecord('path', full), 'x'));
+      blocks.push(buildTarRecord(`${pluginBase}/longfile`, buf, '0'));
+    } else {
+      blocks.push(buildTarRecord(full, buf, '0'));
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return { gz: zlib.gzipSync(Buffer.concat(blocks)), commitSha };
+}
+
+test('v0.4.1 self-updater compareSemver, tar/PAX extraction safety, update check, apply, and rollback', async () => {
+  assert.equal(compareSemver('0.4.1', '0.4.1'), 0);
+  assert.equal(compareSemver('0.4.2', '0.4.1'), 1);
+  assert.equal(compareSemver('0.4.10', '0.4.2'), 1);
+  assert.equal(compareSemver('0.4.2-beta.1', '0.4.2'), -1);
+  assert.equal(compareSemver('0.4.2-beta.2', '0.4.2-beta.1'), 1);
+  assert.equal(compareSemver('04.1.0', '0.4.1'), null);
+  assert.equal(compareSemver('0.4.2-01', '0.4.2'), null);
+  assert.equal(compareSemver('9007199254740993.0.0', '9007199254740992.0.0'), 1);
+
+  const tmpDir = makeTempDir('cb-updater-');
+  let server = null;
+  try {
+    // 1. Rejection of path traversal, symlinks, node_modules, Win32 reserved names, collisions, malformed PAX
+    const traversalTar = zlib.gzipSync(
+      Buffer.concat([
+        buildTarRecord('agy-plugins-main/plugins/codex-bridge/../evil.txt', Buffer.from('x'), '0'),
+        Buffer.alloc(1024, 0),
+      ])
+    );
+    assert.throws(
+      () => extractPluginFromTarGz(traversalTar, path.join(tmpDir, 'bad1')),
+      /Unsafe tar entry path/i
+    );
+
+    const symlinkTar = zlib.gzipSync(
+      Buffer.concat([
+        buildTarRecord('agy-plugins-main/plugins/codex-bridge/src/link.mjs', Buffer.alloc(0), '2'),
+        Buffer.alloc(1024, 0),
+      ])
+    );
+    assert.throws(
+      () => extractPluginFromTarGz(symlinkTar, path.join(tmpDir, 'bad2')),
+      /Refusing symlink\/hardlink/i
+    );
+
+    const nmTar = zlib.gzipSync(
+      Buffer.concat([
+        buildTarRecord('agy-plugins-main/plugins/codex-bridge/node_modules/pkg/index.js', Buffer.from('x'), '0'),
+        Buffer.alloc(1024, 0),
+      ])
+    );
+    assert.throws(
+      () => extractPluginFromTarGz(nmTar, path.join(tmpDir, 'bad3')),
+      /Disallowed path/i
+    );
+
+    const winReservedTar = zlib.gzipSync(
+      Buffer.concat([
+        buildTarRecord('agy-plugins-main/plugins/codex-bridge/src/CON.mjs', Buffer.from('x'), '0'),
+        Buffer.alloc(1024, 0),
+      ])
+    );
+    assert.throws(
+      () => extractPluginFromTarGz(winReservedTar, path.join(tmpDir, 'bad4')),
+      /reserved device name/i
+    );
+
+    const trailingSpaceTar = zlib.gzipSync(
+      Buffer.concat([
+        buildTarRecord('agy-plugins-main/plugins/codex-bridge/src/dir /file.mjs', Buffer.from('x'), '0'),
+        Buffer.alloc(1024, 0),
+      ])
+    );
+    assert.throws(
+      () => extractPluginFromTarGz(trailingSpaceTar, path.join(tmpDir, 'bad5')),
+      /Disallowed Windows path syntax/i
+    );
+
+    const trailingDotTar = zlib.gzipSync(
+      Buffer.concat([
+        buildTarRecord('agy-plugins-main/plugins/codex-bridge/src/file.mjs.', Buffer.from('x'), '0'),
+        Buffer.alloc(1024, 0),
+      ])
+    );
+    assert.throws(
+      () => extractPluginFromTarGz(trailingDotTar, path.join(tmpDir, 'bad5b')),
+      /Disallowed Windows path syntax/i
+    );
+
+    const dupCaseTar = zlib.gzipSync(
+      Buffer.concat([
+        buildTarRecord('agy-plugins-main/plugins/codex-bridge/src/Dup.mjs', Buffer.from('a'), '0'),
+        buildTarRecord('agy-plugins-main/plugins/codex-bridge/src/dup.mjs', Buffer.from('b'), '0'),
+        Buffer.alloc(1024, 0),
+      ])
+    );
+    assert.throws(
+      () => extractPluginFromTarGz(dupCaseTar, path.join(tmpDir, 'bad6')),
+      /case-colliding archive entry/i
+    );
+
+    const badPaxTar = zlib.gzipSync(
+      Buffer.concat([
+        buildTarRecord('PaxHeaders.0/file', Buffer.from('bad_pax_line_no_length\n'), 'x'),
+        buildTarRecord('agy-plugins-main/plugins/codex-bridge/plugin.json', Buffer.from('{}'), '0'),
+        Buffer.alloc(1024, 0),
+      ])
+    );
+    assert.throws(
+      () => extractPluginFromTarGz(badPaxTar, path.join(tmpDir, 'bad7')),
+      /Malformed PAX/i
+    );
+
+    // 2. Extraction filters runtime files only, exercises PAX 'x' >100 char path, validates real PLUGIN_ROOT graph
+    const longSubPath = `src/${'nested/'.repeat(12)}deep_helper.mjs`;
+    const { gz: gz042, commitSha } = makeFakePluginTarGz('0.4.2', {
+      'src/new-helper.mjs': 'export const added = true;\n',
+      [longSubPath]: 'export const deep = 1;\n',
+    });
+    const stageOk = path.join(tmpDir, 'stage-ok');
+    const extracted = extractPluginFromTarGz(gz042, stageOk);
+    assert.equal(extracted.commit_sha, commitSha);
+    assert.equal(fs.existsSync(path.join(stageOk, longSubPath)), true);
+    assert.equal(fs.existsSync(path.join(stageOk, 'test', 'ignored.test.mjs')), false);
+    assert.equal(fs.existsSync(path.join(stageOk, 'scripts', 'ignored.mjs')), false);
+    assert.equal(fs.existsSync(path.join(stageOk, 'ui', 'src', 'ignored.ts')), false);
+    const validated = validateStagedPlugin(stageOk, { currentDiskVersion: '0.4.1', expectedVersion: '0.4.2' });
+    assert.equal(validated.version, '0.4.2');
+
+    // Broken static import / ESM syntax in staged server must fail validation
+    const stageBrokenGraph = path.join(tmpDir, 'stage-broken-graph');
+    extractPluginFromTarGz(
+      makeFakePluginTarGz('0.4.2', { 'src/mcp-server.mjs': "import './missing-module.mjs';\n" }).gz,
+      stageBrokenGraph
+    );
+    assert.throws(
+      () => validateStagedPlugin(stageBrokenGraph, { currentDiskVersion: '0.4.1' }),
+      /Missing required file.*missing-module\.mjs/i
+    );
+
+    const stageSyntaxErr = path.join(tmpDir, 'stage-syntax-err');
+    extractPluginFromTarGz(
+      makeFakePluginTarGz('0.4.2', { 'src/mcp-server.mjs': 'const broken = ;\n' }).gz,
+      stageSyntaxErr
+    );
+    assert.throws(
+      () => validateStagedPlugin(stageSyntaxErr, { currentDiskVersion: '0.4.1' }),
+      /ESM syntax check failed/i
+    );
+
+    // Real PLUGIN_ROOT runtime copy must pass validateStagedPlugin including static ESM graph
+    const realCopyDir = path.join(tmpDir, 'real-copy');
+    copyRuntimeFiles(PLUGIN_ROOT, realCopyDir);
+    assert.equal(validateStagedPlugin(realCopyDir, { requireNewer: false }).version.length > 0, true);
+
+    // 3. Seed an installed fake target directory at v0.4.1 with an obsolete file in src/
+    const targetDir = path.join(tmpDir, 'installed-codex-bridge');
+    const workDir = path.join(tmpDir, 'work');
+    const { gz: gz041 } = makeFakePluginTarGz('0.4.1', {
+      'src/obsolete-file.mjs': 'export const old = 1;\n',
+    });
+    extractPluginFromTarGz(gz041, targetDir);
+
+    // Spin up local HTTP server serving manifest + tarballs + disallowed redirect test
+    let remoteManifestVersion = '0.4.2';
+    let remoteTarballGz = gz042;
+    let manifestHits = 0;
+    server = http.createServer((req, res) => {
+      if (req.url === '/plugin.json') {
+        manifestHits += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ name: 'codex-bridge', version: remoteManifestVersion }));
+        return;
+      }
+      if (req.url === '/tarball.tar.gz') {
+        res.writeHead(200, { 'content-type': 'application/gzip' });
+        res.end(remoteTarballGz);
+        return;
+      }
+      if (req.url === '/bad-redirect') {
+        res.writeHead(302, { location: 'https://example.com/evil.json' });
+        res.end();
+        return;
+      }
+      if (req.url === '/bad-repo-redirect') {
+        res.writeHead(302, { location: 'https://github.com/other/evil/raw/main/plugin.json' });
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const env = {
+      CODEX_BRIDGE_TEST_MODE: '1',
+      CODEX_BRIDGE_UPDATE_TARGET: targetDir,
+      CODEX_BRIDGE_UPDATE_WORK_DIR: workDir,
+      CODEX_BRIDGE_UPDATE_MANIFEST_URL: `${baseUrl}/plugin.json`,
+      CODEX_BRIDGE_UPDATE_TARBALL_URL: `${baseUrl}/tarball.tar.gz`,
+    };
+    resetUpdateCache();
+
+    // Disallowed redirect host and disallowed GitHub repository path must both fail cleanly
+    if (false) {
+      // keep structure clear
+    }
+    const checkOtherRepo = await checkForUpdates({
+      env: { ...env, CODEX_BRIDGE_UPDATE_MANIFEST_URL: `${baseUrl}/bad-repo-redirect` },
+      runningVersion: '0.4.1',
+      forceRefresh: true,
+    });
+    assert.equal(checkOtherRepo.ok, false);
+    assert.match(checkOtherRepo.error, /disallowed repository path/i);
+
+    const badCheck = await checkForUpdates({
+      env: { ...env, CODEX_BRIDGE_UPDATE_MANIFEST_URL: `${baseUrl}/bad-redirect` },
+      runningVersion: '0.4.1',
+      forceRefresh: true,
+    });
+    assert.equal(badCheck.ok, false);
+    assert.match(badCheck.error, /disallowed update host/i);
+
+    // Symlink inside managed src/ directory must be rejected before backup or rollback
+    const symlinkedTarget = path.join(tmpDir, 'symlinked-target');
+    const outsideDir = path.join(tmpDir, 'outside-secret');
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, 'keep.txt'), 'must-not-delete', 'utf8');
+    extractPluginFromTarGz(gz041, symlinkedTarget);
+    fs.symlinkSync(
+      outsideDir,
+      path.join(symlinkedTarget, 'src', 'linked-out'),
+      process.platform === 'win32' ? 'junction' : 'dir'
+    );
+    const symInspect = inspectUpdateTarget({ ...env, CODEX_BRIDGE_UPDATE_TARGET: symlinkedTarget });
+    assert.equal(symInspect.is_symlink, true);
+    assert.equal(symInspect.can_self_update, false);
+    await assert.rejects(
+      () =>
+        applyUpdate({
+          env: { ...env, CODEX_BRIDGE_UPDATE_TARGET: symlinkedTarget },
+          runningVersion: '0.4.1',
+          confirmed: true,
+        }),
+      /symlink\/junction/i
+    );
+    assert.equal(fs.existsSync(path.join(outsideDir, 'keep.txt')), true);
+
+    // Same-version and version-drift checks
+    remoteTarballGz = gz041;
+    await assert.rejects(
+      () => applyUpdate({ env, runningVersion: '0.4.1', confirmed: true }),
+      /not newer than installed/i
+    );
+    remoteTarballGz = makeFakePluginTarGz('0.4.3').gz;
+    await assert.rejects(
+      () => applyUpdate({ env, runningVersion: '0.4.1', expectedVersion: '0.4.2', confirmed: true }),
+      /changed after check/i
+    );
+    remoteTarballGz = gz042;
+
+    // Real check detects 0.4.2 and caches result
+    const check1 = await checkForUpdates({ env, runningVersion: '0.4.1' });
+    assert.equal(check1.ok, true);
+    assert.equal(check1.update_available, true);
+    assert.equal(check1.latest_version, '0.4.2');
+    assert.equal(manifestHits, 1);
+
+    const checkCached = await checkForUpdates({ env, runningVersion: '0.4.1' });
+    assert.equal(checkCached.cached, true);
+    assert.equal(manifestHits, 1);
+
+    // Guards: unconfirmed, active jobs, source checkout, downgrade, CDN lag
+    await assert.rejects(
+      () => applyUpdate({ env, runningVersion: '0.4.1', confirmed: false }),
+      /explicit confirmation/i
+    );
+    await assert.rejects(
+      () =>
+        applyUpdate({
+          env,
+          runningVersion: '0.4.1',
+          confirmed: true,
+          jobManager: { listJobs: () => [{ status: 'running' }] },
+        }),
+      /still running/i
+    );
+
+    const sourceCheckoutDir = path.join(tmpDir, 'source-checkout');
+    extractPluginFromTarGz(gz041, sourceCheckoutDir);
+    fs.mkdirSync(path.join(sourceCheckoutDir, '.git'), { recursive: true });
+    assert.equal(inspectUpdateTarget({ ...env, CODEX_BRIDGE_UPDATE_TARGET: sourceCheckoutDir }).source_checkout_blocked, true);
+    await assert.rejects(
+      () =>
+        applyUpdate({
+          env: { ...env, CODEX_BRIDGE_UPDATE_TARGET: sourceCheckoutDir },
+          runningVersion: '0.4.1',
+          confirmed: true,
+        }),
+      /source checkout/i
+    );
+
+    // CDN lag check: tarball is still 0.4.1 while expectedVersion is 0.4.2
+    remoteTarballGz = gz041;
+    await assert.rejects(
+      () => applyUpdate({ env, runningVersion: '0.4.1', expectedVersion: '0.4.2', confirmed: true }),
+      /CDN may still be propagating/i
+    );
+
+    // Downgrade check: tarball is 0.4.0 while disk is 0.4.1
+    remoteTarballGz = makeFakePluginTarGz('0.4.0').gz;
+    await assert.rejects(
+      () => applyUpdate({ env, runningVersion: '0.4.1', confirmed: true }),
+      /Refusing downgrade/i
+    );
+
+    // Deterministic mid-apply failure at plugin.json (written LAST, after README & src/new-helper.mjs) must selectively roll back 0.4.1
+    remoteTarballGz = gz042;
+    await assert.rejects(
+      () =>
+        applyUpdate({
+          env,
+          runningVersion: '0.4.1',
+          expectedVersion: '0.4.2',
+          confirmed: true,
+          onBeforeFileWrite: async (relPath) => {
+            if (relPath === 'plugin.json') {
+              throw new Error('simulated failure before manifest promotion');
+            }
+          },
+        }),
+      /rolled back cleanly/i
+    );
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(targetDir, 'plugin.json'), 'utf8')).version,
+      '0.4.1'
+    );
+    assert.match(fs.readFileSync(path.join(targetDir, 'README.md'), 'utf8'), /0\.4\.1/);
+    assert.equal(fs.existsSync(path.join(targetDir, 'src', 'obsolete-file.mjs')), true);
+    assert.equal(fs.existsSync(path.join(targetDir, 'src', 'new-helper.mjs')), false);
+
+    // Successful atomic update 0.4.1 -> 0.4.2
+    const applied = await applyUpdate({
+      env,
+      runningVersion: '0.4.1',
+      expectedVersion: '0.4.2',
+      confirmed: true,
+    });
+    assert.equal(applied.ok, true);
+    assert.equal(applied.previous_version, '0.4.1');
+    assert.equal(applied.updated_version, '0.4.2');
+    assert.equal(applied.commit_sha, commitSha);
+    assert.equal(applied.restart_required, true);
+    assert.equal(fs.existsSync(path.join(targetDir, 'src', 'obsolete-file.mjs')), false);
+    assert.equal(fs.existsSync(path.join(targetDir, 'src', 'new-helper.mjs')), true);
+
+    const postStatus = getUpdateStatus({ env, runningVersion: '0.4.1' });
+    assert.equal(postStatus.restart_required, true);
+    assert.equal(postStatus.disk_version, '0.4.2');
+    assert.equal(fs.existsSync(path.join(workDir, 'update.lock')), false);
+  } finally {
+    resetUpdateCache();
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

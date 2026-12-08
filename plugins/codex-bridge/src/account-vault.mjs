@@ -10,6 +10,7 @@ import {
   getSeatMarkerPath,
   inspectAuthBuffer,
   inspectAuthFile,
+  isUpdateApplyActive,
   resolvePowershellBinary,
   setVaultSwitchActive,
   writeFileAtomicPrivateSync,
@@ -773,6 +774,10 @@ export async function switchAccount({
   }
   if (typeof expectedGeneration !== 'string' || !expectedGeneration.trim()) {
     throw new Error('Missing required "expected_generation" from dry-run preview.');
+  }
+
+  if (isUpdateApplyActive()) {
+    throw new Error('Cannot switch account while a codex-bridge plugin update is being applied.');
   }
 
   setVaultSwitchActive(true);

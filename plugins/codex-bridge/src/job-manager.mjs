@@ -6,6 +6,7 @@ import {
   MAX_WAIT_SEC,
   getMaxConcurrentJobs,
   isTestMode,
+  isUpdateApplyActive,
   isVaultSwitchActive,
   resolveCodexBinary,
 } from './config.mjs';
@@ -162,6 +163,9 @@ export class JobManager {
     this._pruneFinishedJobs();
     if (isVaultSwitchActive()) {
       throw new Error('Codex account switch is in progress; retry once the switch completes.');
+    }
+    if (isUpdateApplyActive()) {
+      throw new Error('Codex Bridge plugin update is being applied; retry once complete.');
     }
 
     const authSync = syncAuthFingerprint(this.env);

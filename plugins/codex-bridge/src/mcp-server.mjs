@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { getAuthFingerprint, getSessionLedgerPath, getUiPanelPath } from './config.mjs';
+import {
+  PLUGIN_VERSION,
+  getAuthFingerprint,
+  getSessionLedgerPath,
+  getUiPanelPath,
+} from './config.mjs';
+import { applyUpdate, checkForUpdates, getUpdateStatus } from './self-updater.mjs';
 import {
   SLOT_NAME_RE,
   dryRunSwitch,
@@ -36,7 +42,7 @@ import {
 
 const SERVER_INFO = {
   name: 'codex-bridge',
-  version: '0.4.0',
+  version: PLUGIN_VERSION,
 };
 
 export const UI_RESOURCE_URI = 'ui://codex-bridge/panel.html';
@@ -389,6 +395,32 @@ const TOOLS = [
     },
     _meta: APP_ONLY_META,
   },
+  {
+    name: 'app_check_update',
+    description: 'Internal UI tool: check GitHub for a newer codex-bridge plugin version.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        force_refresh: { type: 'boolean', default: false },
+      },
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_apply_update',
+    description: 'Internal UI tool: download, verify, and atomically apply a codex-bridge update.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['confirmed'],
+      properties: {
+        confirmed: { type: 'boolean' },
+        expected_version: { type: 'string' },
+      },
+    },
+    _meta: APP_ONLY_META,
+  },
 ];
 
 function toolSuccess(payload) {
@@ -457,6 +489,7 @@ export function createBridgeHandler(env = process.env) {
       had_quota_latch: authSync.hadQuotaLatch,
       quota_guard: guard,
       accounts: getVaultStatus({ env, jobManager }),
+      update: getUpdateStatus({ env, runningVersion: SERVER_INFO.version }),
       jobs: jobManager.listJobs(),
       sessions: sessionStore.listSessions(),
     };
@@ -676,6 +709,31 @@ export function createBridgeHandler(env = process.env) {
       }
       if (name === 'app_manage_session') {
         return toolSuccess(await handleSessionAction(args));
+      }
+      if (name === 'app_check_update') {
+        const checked = await checkForUpdates({
+          env,
+          runningVersion: SERVER_INFO.version,
+          forceRefresh: args?.force_refresh === true,
+        });
+        return toolSuccess({ ...checked, state: buildPanelState() });
+      }
+      if (name === 'app_apply_update') {
+        const applied = await applyUpdate({
+          env,
+          runningVersion: SERVER_INFO.version,
+          expectedVersion:
+            typeof args?.expected_version === 'string' ? args.expected_version.trim() : null,
+          confirmed: args?.confirmed === true,
+          jobManager,
+        });
+        let panelState = null;
+        try {
+          panelState = buildPanelState();
+        } catch {
+          panelState = null;
+        }
+        return toolSuccess({ ...applied, ...(panelState ? { state: panelState } : {}) });
       }
       throw new Error(`Unknown tool: ${name}`);
     } catch (err) {

@@ -1,7 +1,7 @@
 {
   "name": "codex-bridge",
   "displayName": "Codex Bridge",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Local Stdio MCP bridge & Control Panel pairing Antigravity Orchestrator with Codex CLI across fast/deep tiers, 3-stage workflow flow, live quota guard, and safe manual Auth Vault switching.",
   "logo": "assets/logo.png",
   "author": {

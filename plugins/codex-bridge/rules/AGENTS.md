@@ -6,7 +6,7 @@ Pair with Codex CLI as peer engineers:
 - **Goal-first handoff**: pass abs `cwd`, `focus_files`, goal, and constraints in lean English. Adopt valid pushback or show trade-offs.
 
 ## Modes, Flow & Precedence
-- Follow `[codex-bridge state]` & `Flow:` from `PreInvocation` when injected (`peer`, `codex-offload`, `review-only`, `rescue-only`, `agy-only`).
+- Default mode is `peer` (natural Peer Auto: AGY decides when to call Codex). Follow `[codex-bridge state]` & `Flow:` from `PreInvocation` when injected.
 - **Latest explicit user action wins**: `/codex-off`, `/codex-offload`, `/codex-deep`, `/codex-mode`, or UI panel changes override earlier state.
 - **Profiles**: `fast` (default, GPT-6.2 Sol) for routine tasks/reviews; `deep` (GPT-6.2 Astra; `xhigh`/`ultra` for hard bugs) for architecture/high-risk work.
 

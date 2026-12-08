@@ -9,12 +9,34 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
+export const PLUGIN_VERSION = (() => {
+  try {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8')
+    );
+    if (typeof manifest?.version === 'string' && manifest.version.trim()) {
+      return manifest.version.trim();
+    }
+  } catch {
+    // Fallback below if plugin.json is temporarily unavailable.
+  }
+  return '0.4.1';
+})();
+
 let vaultSwitchActive = false;
 export function isVaultSwitchActive() {
   return vaultSwitchActive;
 }
 export function setVaultSwitchActive(active) {
   vaultSwitchActive = Boolean(active);
+}
+
+let updateApplyActive = false;
+export function isUpdateApplyActive() {
+  return updateApplyActive;
+}
+export function setUpdateApplyActive(active) {
+  updateApplyActive = Boolean(active);
 }
 
 export const DEFAULT_WAIT_SEC = 145;
