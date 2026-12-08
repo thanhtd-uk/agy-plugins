@@ -69,6 +69,17 @@ npm --prefix plugins/codex-bridge run doctor
 
 Codex Bridge uses a **Unified Seat** model (`~/.codex/auth.json` + `~/.codex/seat-account.txt`) paired with a cross-platform Auth Vault at `~/.codex-auth-vault/auth.<slot>.json` (overrideable via `CODEX_BRIDGE_AUTH_VAULT`), keeping all Codex sessions, memories, and `codex exec resume` history unified under `~/.codex`.
 
+### Option A — Recommended on Windows (with [codex-account-switcher](https://github.com/thanhtd-uk/codex-account-switcher))
+
+[`codex-account-switcher`](https://github.com/thanhtd-uk/codex-account-switcher) shares the exact same `~/.codex/auth.json`, `seat-account.txt`, and `~/.codex-auth-vault/auth.<slot>.json` layout, providing **100% zero-config compatibility** with `codex-bridge`:
+
+1. Use `codex-account-switcher` (Desktop shortcut menu or CLI) to initialize `acc1`, add/re-login accounts via `-DeviceAuth` + an Incognito browser tab (`[D]` / `[L]`), remove unused slots (`[X]`), or batch-check quota across all slots (`-Quota all`).
+2. Back in Antigravity, `codex-bridge` automatically discovers all slots (`acc1..accN`) so you can inspect them read-only with `/codex-account` and run **Dry-Run + 1-Click Switch** directly from the **Control Panel** (`/codex-mode panel`).
+
+> **Note:** Do not run account switches simultaneously from both `codex-account-switcher` and the Control Panel at the same time; always close active interactive Codex CLI sessions first.
+
+### Option B — Manual Setup (Windows / macOS / Linux)
+
 1. **Initialize primary slot (`acc1`)**: Sign in with `codex login`, open `/codex-mode panel`, expand **Codex Accounts**, and click **Initialize Vault** to snapshot your active seat as `acc1`.
 2. **Add additional slots (`acc2`, `acc3`, ...)**: Close any running interactive Codex CLI sessions, sign in to the next account via `codex login`, and save a copy of `~/.codex/auth.json` as `~/.codex-auth-vault/auth.acc2.json` (or move existing `auth.<slot>.json` files into `~/.codex-auth-vault/`).
 3. **Switch manually**: Inspect slots read-only with `/codex-account`, or open `/codex-mode panel` to run a Dry-Run check and confirm a 1-click switch.
