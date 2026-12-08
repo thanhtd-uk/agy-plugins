@@ -1,6 +1,6 @@
 {
   "name": "codex-bridge",
-  "version": "0.2.1",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -9,9 +9,14 @@
     "node": ">=20.0.0"
   },
   "scripts": {
+    "build:ui": "node scripts/build-ui.mjs",
     "test": "node --test test/*.test.mjs",
     "install:plugin": "node scripts/install.mjs install",
     "doctor": "node scripts/install.mjs doctor",
     "uninstall:plugin": "node scripts/install.mjs uninstall"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "esbuild": "^0.28.2"
   }
 }

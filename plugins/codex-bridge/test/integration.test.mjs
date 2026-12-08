@@ -200,6 +200,19 @@ test('MCP integration: full lifecycle over stdio', async () => {
   const stateDir = makeWorktreeDir('cb-int-state-', false);
   const logFile = path.join(stateDir, 'fake-codex.jsonl');
   const ledgerFile = path.join(stateDir, 'sessions.json');
+  const configFile = path.join(stateDir, 'config.json');
+  const runtimeStateFile = path.join(stateDir, 'runtime-state.json');
+  const codexHomeDir = path.join(stateDir, 'codex-home');
+  const authVaultDir = path.join(stateDir, 'auth-vault');
+  fs.mkdirSync(codexHomeDir, { recursive: true });
+  const makeJwt = (email, acct) => {
+    const h = Buffer.from(JSON.stringify({ alg: 'RS256' })).toString('base64url');
+    const p = Buffer.from(
+      JSON.stringify({ email, sub: `sub-${acct}`, 'https://api.openai.com/auth': { chatgpt_account_id: acct } })
+    ).toString('base64url');
+    return JSON.stringify({ tokens: { id_token: `${h}.${p}.s`, access_token: `${h}.${p}.a` } });
+  };
+  fs.writeFileSync(path.join(codexHomeDir, 'auth.json'), makeJwt('int1@example.com', 'acct-int-1'), 'utf8');
 
   const tmpFilesBefore = new Set(
     fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('codex-bridge-'))
@@ -212,6 +225,10 @@ test('MCP integration: full lifecycle over stdio', async () => {
       CODEX_BRIDGE_BIN: process.execPath,
       CODEX_BRIDGE_BIN_ARGS_PREFIX: JSON.stringify([FAKE_CODEX_PATH]),
       CODEX_BRIDGE_SESSION_STORE: ledgerFile,
+      CODEX_BRIDGE_CONFIG_PATH: configFile,
+      CODEX_BRIDGE_STATE_PATH: runtimeStateFile,
+      CODEX_BRIDGE_AUTH_VAULT: authVaultDir,
+      CODEX_HOME: codexHomeDir,
       CODEX_BRIDGE_MAX_JOBS: '3',
     });
     try {
@@ -248,22 +265,75 @@ test('MCP integration: full lifecycle over stdio', async () => {
     CODEX_BRIDGE_BIN: process.execPath,
     CODEX_BRIDGE_BIN_ARGS_PREFIX: JSON.stringify([FAKE_CODEX_PATH]),
     CODEX_BRIDGE_SESSION_STORE: ledgerFile,
+    CODEX_BRIDGE_CONFIG_PATH: configFile,
+    CODEX_BRIDGE_STATE_PATH: runtimeStateFile,
+    CODEX_BRIDGE_AUTH_VAULT: authVaultDir,
+    CODEX_HOME: codexHomeDir,
     CODEX_BRIDGE_MAX_JOBS: '3',
     FAKE_CODEX_LOG_FILE: logFile,
   });
 
   try {
-    // 1. initialize (2025-03-26) + tools/list + batch dispatch
+    // 1. initialize (2025-03-26) + capabilities.resources + tools/list + resources + batch dispatch
     const init = await client.request('initialize', { protocolVersion: '2025-03-26' });
     assert.equal(init.result.protocolVersion, '2025-03-26');
     assert.equal(init.result.serverInfo.name, 'codex-bridge');
+    assert.deepEqual(init.result.capabilities, { tools: {}, resources: {} });
     const listRes = await client.request('tools/list');
     assert.deepEqual(
       listRes.result.tools.map((t) => t.name),
-      ['codex_exec', 'codex_review', 'codex_job', 'codex_session']
+      [
+        'codex_exec',
+        'codex_review',
+        'codex_job',
+        'codex_session',
+        'open_codex_panel',
+        'codex_config',
+        'codex_account',
+        'app_get_state',
+        'app_save_config',
+        'app_account_status',
+        'app_account_init',
+        'app_account_dry_run',
+        'app_account_switch',
+        'app_account_recover',
+        'app_get_usage',
+        'app_manage_job',
+        'app_manage_session',
+      ]
     );
     assert.deepEqual(listRes.result.tools[0].inputSchema.properties.profile.enum, ['fast', 'deep']);
     assert.deepEqual(listRes.result.tools[1].inputSchema.properties.profile.enum, ['fast', 'deep']);
+    const accountTool = listRes.result.tools.find((t) => t.name === 'codex_account');
+    assert.deepEqual(accountTool.inputSchema.properties.action.enum, ['status', 'list']);
+    const panelTool = listRes.result.tools.find((t) => t.name === 'open_codex_panel');
+    assert.equal(panelTool._meta.ui.resourceUri, 'ui://codex-bridge/panel.html');
+    assert.equal(panelTool._meta['com.google.antigravity/ui'].entrypoints.length, 2);
+    for (const appToolName of [
+      'app_get_state',
+      'app_save_config',
+      'app_account_status',
+      'app_account_init',
+      'app_account_dry_run',
+      'app_account_switch',
+      'app_account_recover',
+      'app_get_usage',
+      'app_manage_job',
+      'app_manage_session',
+    ]) {
+      const appTool = listRes.result.tools.find((t) => t.name === appToolName);
+      assert.deepEqual(appTool._meta.ui.visibility, ['app']);
+    }
+
+    const resList = await client.request('resources/list');
+    assert.equal(resList.result.resources.length, 1);
+    assert.equal(resList.result.resources[0].uri, 'ui://codex-bridge/panel.html');
+    assert.equal(resList.result.resources[0].mimeType, 'text/html;profile=mcp-app');
+
+    const resRead = await client.request('resources/read', { uri: 'ui://codex-bridge/panel.html' });
+    assert.equal(resRead.result.contents[0].mimeType, 'text/html;profile=mcp-app');
+    assert.equal(resRead.result.contents[0]._meta.ui.prefersBorder, false);
+    assert.match(resRead.result.contents[0].text, /<!DOCTYPE html>/i);
 
     const batchRes = await client.requestBatch([
       { jsonrpc: '2.0', id: 901, method: 'ping', params: {} },
@@ -547,6 +617,117 @@ test('MCP integration: full lifecycle over stdio', async () => {
     });
     assert.equal(afterTimeoutWrite.isError, false);
     assert.equal(afterTimeoutWrite.data.status, 'completed');
+
+    // 8d. v0.3 MCP App tools, codex_config, app_get_usage, and quota guard + auth switch over stdio
+    const panelRes = await client.request('tools/call', { name: 'open_codex_panel', arguments: {} });
+    assert.equal(Boolean(panelRes.result.structuredContent), true);
+    assert.equal(panelRes.result.structuredContent.config.mode, 'peer');
+
+    const cfgSet = await client.callTool('codex_config', {
+      action: 'set',
+      mode: 'codex-offload',
+      include_usage: true,
+      force_refresh: true,
+    });
+    assert.equal(cfgSet.isError, false);
+    assert.equal(cfgSet.data.config.mode, 'codex-offload');
+    assert.equal(cfgSet.data.usage.five_hour.remaining_percent, 85);
+
+    const appSave = await client.callTool('app_save_config', { mode: 'review-only' });
+    assert.equal(appSave.isError, false);
+    assert.equal(appSave.data.config.mode, 'review-only');
+
+    const appState = await client.callTool('app_get_state', {});
+    assert.equal(appState.isError, false);
+    assert.equal(appState.data.config.mode, 'review-only');
+
+    const appUsage = await client.callTool('app_get_usage', { force_refresh: true });
+    assert.equal(appUsage.isError, false);
+    assert.equal(appUsage.data.ok, true);
+    assert.equal(appUsage.data.usage.weekly.remaining_percent, 75);
+
+    const appJobs = await client.callTool('app_manage_job', { action: 'list' });
+    assert.equal(appJobs.isError, false);
+    assert.ok(Array.isArray(appJobs.data.jobs));
+
+    const appSessions = await client.callTool('app_manage_session', { action: 'list' });
+    assert.equal(appSessions.isError, false);
+    assert.ok(Array.isArray(appSessions.data.sessions));
+
+    const cfgReset = await client.callTool('codex_config', { action: 'reset' });
+    assert.equal(cfgReset.isError, false);
+    assert.equal(cfgReset.data.config.mode, 'peer');
+
+    const quotaFail = await client.callTool('codex_exec', {
+      cwd: sandboxDir,
+      prompt: '[SCENARIO:quota_limit] trigger limit',
+    });
+    assert.equal(quotaFail.isError, true);
+    assert.equal(quotaFail.data.quota_limited, true);
+
+    const guardBlocked = await client.callTool('codex_exec', {
+      cwd: sandboxDir,
+      prompt: '[SCENARIO:fast_exec] should be blocked by guard',
+    });
+    assert.equal(guardBlocked.isError, true);
+    assert.equal(guardBlocked.data.quota_guard_blocked, true);
+
+    // Switch auth.json -> Pre-flight Quota Guard clears automatically
+    fs.writeFileSync(path.join(codexHomeDir, 'auth.json'), makeJwt('int2@example.com', 'acct-int-2'), 'utf8');
+    const afterSwitch = await client.callTool('codex_exec', {
+      cwd: sandboxDir,
+      prompt: '[SCENARIO:fast_exec] works after switch',
+    });
+    assert.equal(afterSwitch.isError, false);
+    assert.equal(afterSwitch.data.status, 'completed');
+
+    // 8e. v0.4 workflow config + read-only codex_account + app_account_* vault lifecycle
+    const wfSet = await client.callTool('codex_config', {
+      action: 'set',
+      mode: 'peer',
+      workflow: { design: 'agy_plus_astra', code: 'split_sol', verify: 'tests_plus_review_deep' },
+    });
+    assert.equal(wfSet.isError, false);
+    assert.match(wfSet.data.workflow_line, /AGY\+Sol\(fast\) split/);
+
+    const acctReadOnly = await client.callTool('codex_account', { action: 'status' });
+    assert.equal(acctReadOnly.isError, false);
+    assert.equal(acctReadOnly.data.initialized, false);
+
+    const acctInvalidAction = await client.callTool('codex_account', { action: 'switch' });
+    assert.equal(acctInvalidAction.isError, true);
+
+    const initVaultRes = await client.callTool('app_account_init', { slot_name: 'acc1' });
+    assert.equal(initVaultRes.isError, false);
+    assert.equal(initVaultRes.data.accounts.active_slot, 'acc1');
+
+    fs.writeFileSync(path.join(authVaultDir, 'auth.acc2.json'), makeJwt('int3@example.com', 'acct-int-3'), 'utf8');
+    const dryRes = await client.callTool('app_account_dry_run', { target_slot: 'acc2' });
+    assert.equal(dryRes.isError, false);
+    assert.equal(typeof dryRes.data.generation, 'string');
+
+    const unconfirmedSwitch = await client.callTool('app_account_switch', {
+      target_slot: 'acc2',
+      expected_generation: dryRes.data.generation,
+      confirmed: false,
+    });
+    assert.equal(unconfirmedSwitch.isError, true);
+    assert.match(unconfirmedSwitch.data.error, /explicit ui confirmation/i);
+
+    if (dryRes.data.can_switch) {
+      const switchedRes = await client.callTool('app_account_switch', {
+        target_slot: 'acc2',
+        expected_generation: dryRes.data.generation,
+        confirmed: true,
+      });
+      assert.equal(switchedRes.isError, false);
+      assert.equal(switchedRes.data.to_slot, 'acc2');
+      assert.equal(switchedRes.data.vault.active_slot, 'acc2');
+
+      const recoverClean = await client.callTool('app_account_recover', {});
+      assert.equal(recoverClean.isError, false);
+      assert.equal(recoverClean.data.recovered, 'clean');
+    }
 
     // 9. Verify no leaked temp output files
     const tmpFilesAfter = fs

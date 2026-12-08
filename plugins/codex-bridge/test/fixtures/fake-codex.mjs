@@ -34,7 +34,88 @@ function readAllStdin() {
   });
 }
 
+async function handleAppServer() {
+  let buf = '';
+  process.stdin.setEncoding('utf8');
+  for await (const chunk of process.stdin) {
+    buf += chunk;
+    const lines = buf.split(/\r?\n/);
+    buf = lines.pop() ?? '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (msg.id === undefined) continue;
+      if (msg.method === 'initialize') {
+        process.stdout.write(
+          JSON.stringify({ id: msg.id, result: { userAgent: 'codex-fake/0.173.0' } }) + '\n'
+        );
+      } else if (msg.method === 'account/rateLimits/read') {
+        const delayMs = Number(process.env.FAKE_CODEX_APP_SERVER_DELAY_MS || 0);
+        if (delayMs > 0) {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
+        const result = process.env.FAKE_CODEX_USAGE_JSON
+          ? JSON.parse(process.env.FAKE_CODEX_USAGE_JSON)
+          : {
+              ordinaryUsageAllowed: true,
+              accountId: 'acct-secret-id-123',
+              rateLimits: {
+                limitId: 'codex',
+                planType: 'team',
+                primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: 1796730055 },
+                secondary: { usedPercent: 25, windowDurationMins: 10080, resetsAt: 1797316855 },
+                credits: { hasCredits: false, unlimited: false, balance: null },
+                spendControlReached: false,
+                rateLimitReachedType: null,
+              },
+              rateLimitsByLimitId: {
+                codex: {
+                  limitId: 'codex',
+                  planType: 'team',
+                  primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: 1796730055 },
+                  secondary: { usedPercent: 25, windowDurationMins: 10080, resetsAt: 1797316855 },
+                  credits: { hasCredits: false, unlimited: false, balance: null },
+                  spendControlReached: false,
+                  rateLimitReachedType: null,
+                },
+              },
+              rateLimitResetCredits: {
+                availableCount: 1,
+                credits: [
+                  {
+                    id: 'secret-credit-uuid-999',
+                    resetType: 'codexRateLimits',
+                    status: 'available',
+                    expiresAt: 1798265155,
+                    title: 'Full reset (Weekly + 5 hr)',
+                    description: 'Free reset credit',
+                  },
+                ],
+              },
+            };
+        process.stdout.write(JSON.stringify({ id: msg.id, result }) + '\n');
+      } else {
+        process.stdout.write(
+          JSON.stringify({ id: msg.id, error: { code: -32601, message: 'Method not found' } }) +
+            '\n'
+        );
+      }
+    }
+  }
+}
+
 async function main() {
+  if (argv[0] === 'app-server') {
+    await handleAppServer();
+    return;
+  }
+
   if (argv[0] === 'archive') {
     logInvocation('');
     console.log(`Archived ${argv[1] || ''}`);
@@ -86,6 +167,16 @@ async function main() {
   if (scenario === 'error_exec') {
     console.error('Simulated Codex CLI failure: invalid config or model');
     process.exit(3);
+  }
+
+  if (scenario === 'quota_limit') {
+    console.error('ERROR: 429 Too Many Requests: usage limit reached');
+    process.exit(1);
+  }
+
+  if (scenario === 'auth_mismatch') {
+    console.error('ERROR: 401 unauthorized: thread not found for current account');
+    process.exit(1);
   }
 
   if (scenario === 'policy_blocked') {

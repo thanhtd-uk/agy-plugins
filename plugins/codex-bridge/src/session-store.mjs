@@ -1,8 +1,6 @@
-import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
-import path from 'node:path';
-import { getSessionLedgerPath, resolveCodexBinary } from './config.mjs';
+import { getSessionLedgerPath, resolveCodexBinary, writeJsonAtomicSync } from './config.mjs';
 import { SESSION_ID_RE, UUID_RE } from './validation.mjs';
 
 function runCodexSubcommand(binInfo, args) {
@@ -54,20 +52,7 @@ export class SessionStore {
   }
 
   _writeLedger(data) {
-    const dir = path.dirname(this.ledgerPath);
-    fs.mkdirSync(dir, { recursive: true });
-    const tmpPath = `${this.ledgerPath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    try {
-      fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
-      fs.renameSync(tmpPath, this.ledgerPath);
-    } catch (err) {
-      try {
-        fs.rmSync(tmpPath, { force: true });
-      } catch {
-        // best-effort temp cleanup
-      }
-      throw err;
-    }
+    writeJsonAtomicSync(this.ledgerPath, data);
   }
 
   _hasTrackedEntry(sessions, sid) {
@@ -100,6 +85,7 @@ export class SessionStore {
     profile = null,
     model = null,
     reasoning_effort = null,
+    auth_fingerprint = null,
     summary,
     onlyIfTracked = false,
   }) {
@@ -118,6 +104,7 @@ export class SessionStore {
     const nextEffort = preserveExistingModel
       ? (reasoning_effort ?? existing?.reasoning_effort ?? null)
       : (reasoning_effort ?? null);
+    const nextAuthFingerprint = auth_fingerprint || existing?.auth_fingerprint || null;
     const entry = {
       session_id,
       cwd,
@@ -125,6 +112,7 @@ export class SessionStore {
       profile: nextProfile,
       model: nextModel,
       reasoning_effort: nextEffort,
+      ...(nextAuthFingerprint ? { auth_fingerprint: nextAuthFingerprint } : {}),
       created_at: existing?.created_at ?? now,
       last_used_at: now,
       status: 'active',

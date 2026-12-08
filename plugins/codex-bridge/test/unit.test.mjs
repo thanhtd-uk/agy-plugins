@@ -20,6 +20,7 @@ import {
   DEFAULT_DEEP_MODEL,
   DEFAULT_FAST_EFFORT,
   DEFAULT_FAST_MODEL,
+  getAuthFingerprint,
   getProfileConfig,
   resolveCodexBinary,
   resolveGitBinary,
@@ -27,14 +28,45 @@ import {
   resolveTaskkillBinary,
 } from '../src/config.mjs';
 import {
+  classifyCodexArgv,
+  dryRunSwitch,
+  getVaultStatus,
+  initVault,
+  recoverVault,
+  scanCodexBlockers,
+  switchAccount,
+} from '../src/account-vault.mjs';
+import {
+  invalidateUsageCache,
+  normalizeUsageSnapshot,
+  readCodexUsage,
+} from '../src/codex-usage.mjs';
+import {
   composeCustomTargetReviewPrompt,
   composeExecPrompt,
   truncateOutput,
 } from '../src/handoff.mjs';
 import { JobManager, detectPolicyBlockWarning, detectQuotaLimitWarning } from '../src/job-manager.mjs';
+import {
+  MODE_DEFAULT_WORKFLOWS,
+  PEER_FLOW_PRESETS,
+  formatWorkflowLine,
+  loadOrchestratorConfig,
+  readCodexCatalog,
+  readTopLevelCodexConfigToml,
+  resetOrchestratorConfig,
+  saveOrchestratorConfig,
+} from '../src/orchestrator-config.mjs';
+import {
+  evaluateQuotaGuard,
+  readRuntimeState,
+  syncAuthFingerprint,
+  writeRuntimeState,
+} from '../src/runtime-state.mjs';
 import { SessionStore } from '../src/session-store.mjs';
 import { validateCwd, validateExecInput, validateReviewInput } from '../src/validation.mjs';
 import { cmdUninstall, copyRuntimeFiles, isBlockingFinding, validateInstallTarget } from '../scripts/install.mjs';
+import { runSyncHook } from '../hooks/sync-config.mjs';
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FAKE_CODEX_PATH = path.join(PLUGIN_ROOT, 'test', 'fixtures', 'fake-codex.mjs');
@@ -659,10 +691,17 @@ test('validateInstallTarget & copyRuntimeFiles guard against unrelated directori
     const freshTarget = path.join(tmpDir, 'fresh-codex-bridge');
     copyRuntimeFiles(srcRoot, freshTarget);
     assert.ok(fs.existsSync(path.join(freshTarget, 'plugin.json')));
+    assert.ok(fs.existsSync(path.join(freshTarget, 'hooks.json')));
+    assert.ok(fs.existsSync(path.join(freshTarget, 'hooks', 'sync-config.mjs')));
+    assert.ok(fs.existsSync(path.join(freshTarget, 'ui', 'dist', 'panel.html')));
+    assert.equal(fs.existsSync(path.join(freshTarget, 'ui', 'src')), false);
+    assert.equal(fs.existsSync(path.join(freshTarget, 'node_modules')), false);
     assert.ok(fs.existsSync(path.join(freshTarget, 'assets', 'logo.png')));
     assert.ok(fs.existsSync(path.join(freshTarget, 'skills', 'codex-offload', 'SKILL.md')));
     assert.ok(fs.existsSync(path.join(freshTarget, 'skills', 'codex-off', 'SKILL.md')));
     assert.ok(fs.existsSync(path.join(freshTarget, 'skills', 'codex-deep', 'SKILL.md')));
+    assert.ok(fs.existsSync(path.join(freshTarget, 'skills', 'codex-mode', 'SKILL.md')));
+    assert.ok(fs.existsSync(path.join(freshTarget, 'skills', 'codex-account', 'SKILL.md')));
     assert.equal(isBlockingFinding({ severity: 'note', message: 'optional hint' }), false);
     assert.equal(isBlockingFinding({ severity: 'info', message: 'informational' }), false);
     assert.equal(isBlockingFinding({ severity: 'warning', message: 'warn' }), true);
@@ -2378,5 +2417,830 @@ test('detectQuotaLimitWarning & JobManager flag failed quota-limited runs withou
     assert.equal(okRes.warnings, undefined);
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.3 orchestrator config, inherit sentinel, read-only default, and top-level TOML parser', () => {
+  const tmpDir = makeTempDir('cb-orch-');
+  try {
+    const codexHome = path.join(tmpDir, 'codex-home');
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(codexHome, 'config.toml'),
+      [
+        'model = "gpt-6.2-sol" # inline comment',
+        'model_reasoning_effort = "medium"',
+        '',
+        "[projects.'C:\\\\tmp']",
+        'model = "wrong-nested-model"',
+        'model_reasoning_effort = "ultra"',
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(codexHome, 'models_cache.json'),
+      JSON.stringify({
+        models: [
+          {
+            slug: 'gpt-6.2-sol',
+            display_name: 'GPT-6.2 Sol',
+            supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }],
+          },
+        ],
+      }),
+      'utf8'
+    );
+
+    const parsedToml = readTopLevelCodexConfigToml(fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8'));
+    assert.equal(parsedToml.model, 'gpt-6.2-sol');
+    assert.equal(parsedToml.model_reasoning_effort, 'medium');
+
+    const env = {
+      CODEX_HOME: codexHome,
+      CODEX_BRIDGE_CONFIG_PATH: path.join(tmpDir, 'config.json'),
+    };
+    const catalog = readCodexCatalog(env);
+    assert.equal(catalog.toml_defaults.model, 'gpt-6.2-sol');
+    assert.equal(catalog.models.length, 1);
+    assert.equal(catalog.models[0].supported_reasoning_levels[1].effort, 'high');
+
+    const saved = saveOrchestratorConfig(
+      {
+        mode: 'codex-offload',
+        default_profile: 'deep',
+        profiles: {
+          deep: { model: '', reasoning_effort: 'inherit' },
+        },
+      },
+      env
+    );
+    assert.equal(saved.mode, 'codex-offload');
+    assert.equal(saved.profiles.deep.model, 'inherit');
+    assert.equal(saved.profiles.deep.reasoning_effort, 'inherit');
+
+    const reloaded = loadOrchestratorConfig(env);
+    assert.equal(reloaded.hasUserConfig, true);
+    assert.equal(reloaded.config.mode, 'codex-offload');
+
+    const workDir = path.join(tmpDir, 'work');
+    fs.mkdirSync(workDir);
+    const spec = validateExecInput({ cwd: workDir, prompt: 'inherit check' }, env);
+    assert.equal(spec.mode, 'read-only');
+    assert.equal(spec.profile, 'deep');
+    assert.equal(spec.model, null);
+    assert.equal(spec.reasoning_effort, null);
+    const args = buildCodexExecArgs(spec, path.join(tmpDir, 'out.txt'));
+    assert.equal(args.includes('-m'), false);
+    assert.equal(args.some((a) => a.startsWith('model_reasoning_effort=')), false);
+
+    const resetCfg = resetOrchestratorConfig(env);
+    assert.equal(resetCfg.mode, 'peer');
+    assert.equal(resetCfg.profiles.deep.model, DEFAULT_DEEP_MODEL);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.3 codex-usage normalizes resetsAt, strips PII, supports mock/app-server, and invalidates on auth switch', async () => {
+  const tmpDir = makeTempDir('cb-usage-');
+  try {
+    const codexHome = path.join(tmpDir, 'codex-home');
+    fs.mkdirSync(codexHome, { recursive: true });
+    const authPath = path.join(codexHome, 'auth.json');
+    fs.writeFileSync(authPath, '{"token":"acc-1"}', 'utf8');
+
+    const mockPath = path.join(tmpDir, 'usage-mock.json');
+    fs.writeFileSync(
+      mockPath,
+      JSON.stringify({
+        accountId: 'secret-account-xyz',
+        ordinaryUsageAllowed: true,
+        rateLimitsByLimitId: {
+          codex: {
+            planType: 'plus',
+            primary: { usedPercent: 30, windowDurationMins: 300, resetsAt: 1796730055 },
+            secondary: { usedPercent: 10, windowDurationMins: 10080, resetsAt: 1797316855 },
+            credits: { hasCredits: false, unlimited: false, balance: null },
+          },
+        },
+        rateLimitResetCredits: {
+          availableCount: 1,
+          credits: [
+            {
+              id: 'secret-credit-1',
+              status: 'available',
+              expiresAt: 1798265155,
+              title: 'Full reset',
+              description: 'Read-only check',
+            },
+          ],
+        },
+      }),
+      'utf8'
+    );
+
+    const directNorm = normalizeUsageSnapshot(JSON.parse(fs.readFileSync(mockPath, 'utf8')), {
+      authFingerprint: '100:17',
+      nowMs: 123456,
+    });
+    assert.equal(directNorm.five_hour.remaining_percent, 70);
+    assert.equal(directNorm.five_hour.resets_at_ms, 1796730055 * 1000);
+    assert.equal(directNorm.reset_credits.available_count, 1);
+    assert.equal('accountId' in directNorm, false);
+    assert.equal('id' in directNorm.reset_credits.available[0], false);
+
+    const statePath = path.join(tmpDir, 'runtime-state.json');
+    const mockEnv = {
+      CODEX_HOME: codexHome,
+      CODEX_BRIDGE_STATE_PATH: statePath,
+      CODEX_BRIDGE_USAGE_MOCK_FILE: mockPath,
+      CODEX_BRIDGE_TEST_MODE: '1',
+    };
+    invalidateUsageCache();
+    const mockSnap = await readCodexUsage({ env: mockEnv });
+    assert.equal(mockSnap.five_hour.remaining_percent, 70);
+    assert.equal(readRuntimeState(mockEnv).quota_snapshot.five_hour.remaining_percent, 70);
+
+    // Live JSON-RPC via fake-codex app-server
+    const liveEnv = {
+      ...process.env,
+      CODEX_HOME: codexHome,
+      CODEX_BRIDGE_STATE_PATH: statePath,
+      CODEX_BRIDGE_TEST_MODE: '1',
+      CODEX_BRIDGE_BIN: process.execPath,
+      CODEX_BRIDGE_BIN_ARGS_PREFIX: JSON.stringify([FAKE_CODEX_PATH]),
+      FAKE_CODEX_USAGE_JSON: JSON.stringify({
+        ordinaryUsageAllowed: true,
+        accountId: 'live-secret',
+        rateLimitsByLimitId: {
+          codex: {
+            planType: 'team',
+            primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: 1796730055 },
+            secondary: { usedPercent: 5, windowDurationMins: 10080, resetsAt: 1797316855 },
+            credits: { hasCredits: false, unlimited: false, balance: null },
+          },
+        },
+      }),
+    };
+    invalidateUsageCache();
+    const liveSnap1 = await readCodexUsage({ env: liveEnv, forceRefresh: true });
+    assert.equal(liveSnap1.five_hour.remaining_percent, 88);
+
+    // Switch auth.json -> fingerprint changes -> cache invalidates and refreshes
+    fs.writeFileSync(authPath, '{"token":"acc-2-different-length"}', 'utf8');
+    liveEnv.FAKE_CODEX_USAGE_JSON = JSON.stringify({
+      ordinaryUsageAllowed: true,
+      rateLimitsByLimitId: {
+        codex: {
+          planType: 'pro',
+          primary: { usedPercent: 5, windowDurationMins: 300, resetsAt: 1796730055 },
+          secondary: { usedPercent: 2, windowDurationMins: 10080, resetsAt: 1797316855 },
+          credits: { hasCredits: true, unlimited: false, balance: '10' },
+        },
+      },
+    });
+    const liveSnap2 = await readCodexUsage({ env: liveEnv });
+    assert.equal(liveSnap2.five_hour.remaining_percent, 95);
+    assert.equal(liveSnap2.credits.has_credits, true);
+  } finally {
+    invalidateUsageCache();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.3 Pre-flight Quota Guard blocks cleanly, honors extra credits, and clears on auth switch', async () => {
+  const tmpDir = makeTempDir('cb-guard-');
+  try {
+    const codexHome = path.join(tmpDir, 'codex-home');
+    const workDir = path.join(tmpDir, 'work');
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(workDir, { recursive: true });
+    const authPath = path.join(codexHome, 'auth.json');
+    fs.writeFileSync(authPath, '{"token":"acc-a"}', 'utf8');
+
+    const env = {
+      ...process.env,
+      CODEX_HOME: codexHome,
+      CODEX_BRIDGE_TEST_MODE: '1',
+      CODEX_BRIDGE_CONFIG_PATH: path.join(tmpDir, 'config.json'),
+      CODEX_BRIDGE_STATE_PATH: path.join(tmpDir, 'runtime-state.json'),
+      CODEX_BRIDGE_BIN: process.execPath,
+    };
+
+    const fp1 = getAuthFingerprint(env);
+    // Credits active -> 0% five_hour must NOT false-positive block
+    const creditsGuard = evaluateQuotaGuard({
+      config: loadOrchestratorConfig(env).config,
+      authFingerprint: fp1,
+      nowMs: 1_000_000,
+      runtimeState: {
+        auth_fingerprint: fp1,
+        last_quota_hit: null,
+        quota_snapshot: {
+          fetched_at_ms: 995_000,
+          auth_fingerprint: fp1,
+          ordinary_usage_allowed: true,
+          spend_control_reached: false,
+          credits: { has_credits: true, unlimited: false, balance: '5' },
+          five_hour: { remaining_percent: 0, resets_at_ms: 2_000_000 },
+          weekly: { remaining_percent: 0, resets_at_ms: 5_000_000 },
+        },
+      },
+    });
+    assert.equal(creditsGuard.blocked, false);
+
+    // No extra credits + low five_hour -> blocks immediately at 0ms
+    let spawnCount = 0;
+    const store = new SessionStore(path.join(tmpDir, 'sessions.json'));
+    const manager = new JobManager({
+      sessionStore: store,
+      env,
+      startRun: () => {
+        spawnCount += 1;
+        return {
+          pid: 500001,
+          getProgress: () => ({ events_count: 1, last_event: 'error' }),
+          cancel: async () => ({ ok: true }),
+          donePromise: Promise.resolve({
+            exitCode: 1,
+            signal: null,
+            spawnError: null,
+            output: '',
+            stderr: 'ERROR: 429 Too Many Requests: usage limit reached',
+            policyBlocked: false,
+            session_id: '11111111-2222-4333-8444-555555555555',
+            usage: null,
+            worktree: null,
+            usedExecFallback: false,
+          }),
+        };
+      },
+    });
+
+    const firstHit = await manager.startAndWait(
+      validateExecInput({ cwd: workDir, prompt: 'hit limit' }, env)
+    );
+    assert.equal(firstHit.status, 'failed');
+    assert.equal(firstHit.quota_limited, true);
+    assert.equal(spawnCount, 1);
+
+    // Second call must be blocked by 0ms Pre-flight Guard without spawning Codex
+    const blockedCall = await manager.startAndWait(
+      validateExecInput({ cwd: workDir, prompt: 'should guard block' }, env)
+    );
+    assert.equal(blockedCall.status, 'failed');
+    assert.equal(blockedCall.quota_limited, true);
+    assert.equal(blockedCall.quota_guard_blocked, true);
+    assert.equal(spawnCount, 1);
+
+    // bypass_quota_guard=true skips guard
+    await manager.startAndWait(
+      validateExecInput({ cwd: workDir, prompt: 'bypass', bypass_quota_guard: true }, env)
+    );
+    assert.equal(spawnCount, 2);
+
+    // Switch auth.json manually -> latch clears automatically and resume auth-mismatch warns cleanly
+    fs.writeFileSync(authPath, '{"token":"acc-b-longer-secret"}', 'utf8');
+    store.recordSession({
+      session_id: '11111111-2222-4333-8444-555555555555',
+      cwd: workDir,
+      mode: 'read-only',
+      profile: 'fast',
+      model: 'gpt-6.2-sol',
+      auth_fingerprint: fp1,
+      summary: 'old acc session',
+    });
+
+    const authMismatchManager = new JobManager({
+      sessionStore: store,
+      env,
+      startRun: () => {
+        spawnCount += 1;
+        return {
+          pid: 500002,
+          getProgress: () => ({ events_count: 1, last_event: 'error' }),
+          cancel: async () => ({ ok: true }),
+          donePromise: Promise.resolve({
+            exitCode: 1,
+            signal: null,
+            spawnError: null,
+            output: '',
+            stderr: '401 unauthorized: thread not found',
+            policyBlocked: false,
+            session_id: '11111111-2222-4333-8444-555555555555',
+            usage: null,
+            worktree: null,
+            usedExecFallback: false,
+          }),
+        };
+      },
+    });
+    const resumeAfterSwitch = await authMismatchManager.startAndWait(
+      validateExecInput(
+        {
+          cwd: workDir,
+          prompt: 'resume old acc',
+          session_id: '11111111-2222-4333-8444-555555555555',
+        },
+        env
+      )
+    );
+    assert.equal(spawnCount, 3);
+    assert.equal(resumeAfterSwitch.quota_guard_blocked, undefined);
+    assert.ok(resumeAfterSwitch.warnings.some((w) => /account switch/i.test(w)));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.3 PreInvocation hook gates on invocationNum, stays silent on defaults, dedupes, and surfaces recovery', () => {
+  const tmpDir = makeTempDir('cb-hook-');
+  try {
+    const codexHome = path.join(tmpDir, 'codex-home');
+    const artifactDir = path.join(tmpDir, 'artifacts');
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(artifactDir, { recursive: true });
+    const authPath = path.join(codexHome, 'auth.json');
+    fs.writeFileSync(authPath, '{"token":"acc-1"}', 'utf8');
+
+    const env = {
+      CODEX_HOME: codexHome,
+      CODEX_BRIDGE_CONFIG_PATH: path.join(tmpDir, 'config.json'),
+      CODEX_BRIDGE_STATE_PATH: path.join(tmpDir, 'runtime-state.json'),
+    };
+
+    // 1. Default state on invocationNum=0 stays silent `{}` and creates scratch sig
+    const resDefault = runSyncHook(
+      { conversationId: 'conv-1', invocationNum: 0, artifactDirectoryPath: artifactDir },
+      env
+    );
+    assert.deepEqual(resDefault, {});
+    assert.ok(fs.existsSync(path.join(artifactDir, 'scratch', 'codex-bridge-sync.sig')));
+
+    // 2. Change mode -> invocationNum > 0 still exits immediately with `{}`
+    saveOrchestratorConfig({ mode: 'codex-offload' }, env);
+    const resInv1 = runSyncHook(
+      { conversationId: 'conv-1', invocationNum: 1, artifactDirectoryPath: artifactDir },
+      env
+    );
+    assert.deepEqual(resInv1, {});
+
+    // 3. invocationNum=0 injects strict protojson systemMessage on mode change
+    const resChanged = runSyncHook(
+      { conversationId: 'conv-1', invocationNum: 0, artifactDirectoryPath: artifactDir },
+      env
+    );
+    assert.ok(Array.isArray(resChanged.injectSteps));
+    const msg1 = resChanged.injectSteps[0].systemMessage.systemMessage;
+    assert.match(msg1, /\[codex-bridge state\] mode=codex-offload/);
+    assert.match(msg1, /Latest explicit user action/i);
+
+    // 4. Repeat with unchanged state -> dedupes to `{}`
+    const resDedupe = runSyncHook(
+      { conversationId: 'conv-1', invocationNum: 0, artifactDirectoryPath: artifactDir },
+      env
+    );
+    assert.deepEqual(resDedupe, {});
+
+    // 5. Quota hit -> injects quota alert; then auth switch -> injects quota recovery
+    const fp1 = getAuthFingerprint(env);
+    writeRuntimeState(
+      {
+        auth_fingerprint: fp1,
+        last_quota_hit: { at: new Date().toISOString(), auth_fingerprint: fp1, resets_at_ms: null },
+        quota_snapshot: null,
+      },
+      env
+    );
+    const resLimited = runSyncHook(
+      { conversationId: 'conv-1', invocationNum: 0, artifactDirectoryPath: artifactDir },
+      env
+    );
+    assert.match(resLimited.injectSteps[0].systemMessage.systemMessage, /quota=limited/);
+
+    fs.writeFileSync(authPath, '{"token":"acc-2-switched"}', 'utf8');
+    syncAuthFingerprint(env);
+    const resRecovered = runSyncHook(
+      { conversationId: 'conv-1', invocationNum: 0, artifactDirectoryPath: artifactDir },
+      env
+    );
+    assert.match(resRecovered.injectSteps[0].systemMessage.systemMessage, /Quota Recovered/i);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function makeFakeJwtAuth(email, accountId, sub = 'user-sub-1', extra = 'tok') {
+  const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+  const idPayload = Buffer.from(
+    JSON.stringify({
+      email,
+      sub,
+      'https://api.openai.com/auth': { chatgpt_account_id: accountId },
+    })
+  ).toString('base64url');
+  const accessPayload = Buffer.from(
+    JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })
+  ).toString('base64url');
+  return JSON.stringify({
+    tokens: {
+      id_token: `${header}.${idPayload}.sig`,
+      access_token: `${header}.${accessPayload}.${extra}`,
+      refresh_token: `refresh_${extra}`,
+    },
+  });
+}
+
+test('v0.4 workflow presets, Peer 2a/2b, formatWorkflowLine, and PreInvocation Flow injection', () => {
+  const tmpDir = makeTempDir('cb-flow-');
+  try {
+    const codexHome = path.join(tmpDir, 'codex-home');
+    const artifactDir = path.join(tmpDir, 'artifacts');
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(artifactDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(codexHome, 'auth.json'),
+      makeFakeJwtAuth('alice@example.com', 'acct-111'),
+      'utf8'
+    );
+
+    const env = {
+      CODEX_HOME: codexHome,
+      CODEX_BRIDGE_CONFIG_PATH: path.join(tmpDir, 'config.json'),
+      CODEX_BRIDGE_STATE_PATH: path.join(tmpDir, 'runtime-state.json'),
+    };
+
+    const def = loadOrchestratorConfig(env).config;
+    assert.deepEqual(def.workflow, MODE_DEFAULT_WORKFLOWS.peer);
+
+    const offloadCfg = saveOrchestratorConfig({ mode: 'codex-offload' }, env);
+    assert.deepEqual(offloadCfg.workflow, MODE_DEFAULT_WORKFLOWS['codex-offload']);
+
+    const peer2b = saveOrchestratorConfig({ mode: 'peer', workflow: PEER_FLOW_PRESETS['2b'] }, env);
+    assert.equal(peer2b.workflow.code, 'split_sol');
+    assert.equal(peer2b.workflow.verify, 'tests_plus_review_deep');
+    assert.match(formatWorkflowLine(peer2b.workflow), /AGY\+Sol\(fast\) split/);
+
+    const hookRes = runSyncHook(
+      { conversationId: 'flow-conv', invocationNum: 0, artifactDirectoryPath: artifactDir },
+      env
+    );
+    assert.match(
+      hookRes.injectSteps[0].systemMessage.systemMessage,
+      /Flow: Design\[AGY\+Astra\(deep\)\] -> Code\[AGY\+Sol\(fast\) split\] -> Verify\[Tests\+CodexReview\(deep\)\]/
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.4 account-vault init, sanitized status, fail-closed blocker scan, switch, journal & mismatch guards', async () => {
+  const tmpDir = makeTempDir('cb-vault-');
+  try {
+    const codexHome = path.join(tmpDir, 'codex-home');
+    const vaultDir = path.join(tmpDir, 'vault');
+    fs.mkdirSync(codexHome, { recursive: true });
+    const seatAuth = path.join(codexHome, 'auth.json');
+    const acc1Auth = makeFakeJwtAuth('alice@company.com', 'acct-aaa', 'sub-a', 'tok1');
+    const acc2Auth = makeFakeJwtAuth('bob@company.com', 'acct-bbb', 'sub-b', 'tok2');
+    fs.writeFileSync(seatAuth, acc1Auth, 'utf8');
+
+    const env = {
+      CODEX_HOME: codexHome,
+      CODEX_BRIDGE_AUTH_VAULT: vaultDir,
+      CODEX_BRIDGE_CONFIG_PATH: path.join(tmpDir, 'config.json'),
+      CODEX_BRIDGE_STATE_PATH: path.join(tmpDir, 'runtime-state.json'),
+    };
+
+    const cleanExecWin = (_bin, _args, _opts, cb) =>
+      cb(null, JSON.stringify({ ok: true, items: [] }), '');
+    const initialized = await initVault({ env, slotName: 'acc1' });
+    assert.equal(initialized.initialized, true);
+    assert.equal(initialized.active_slot, 'acc1');
+    assert.equal(initialized.slots[0].email_prefix, 'alice');
+
+    // Add acc2 slot to vault + verify no secret leakage
+    fs.writeFileSync(path.join(vaultDir, 'auth.acc2.json'), acc2Auth, 'utf8');
+    const status = getVaultStatus({ env });
+    assert.deepEqual(status.slots.map((s) => s.slot), ['acc1', 'acc2']);
+    const serialized = JSON.stringify(status);
+    assert.equal(serialized.includes('alice@company.com'), false);
+    assert.equal(serialized.includes('acct-aaa'), false);
+    assert.equal(serialized.includes('refresh_tok1'), false);
+
+    // Argv classifier & fail-closed process scan (including `-- app-server` & CIM ok=false)
+    assert.equal(classifyCodexArgv('"C:\\bin\\codex.exe" app-server --listen stdio://').safeExempt, true);
+    assert.equal(classifyCodexArgv('codex exec-server').safeExempt, true);
+    assert.equal(classifyCodexArgv('codex daemon').safeExempt, true);
+    assert.equal(classifyCodexArgv('codex exec -- -').safeExempt, false);
+    assert.equal(classifyCodexArgv('codex -- app-server').safeExempt, false);
+    assert.equal(classifyCodexArgv('codex "secret prompt text"').kind, 'interactive');
+    assert.equal(classifyCodexArgv('').safeExempt, false);
+
+    const winBlocked = await scanCodexBlockers({
+      env,
+      platform: 'win32',
+      powershellBin: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      execFileFn: (_b, _a, _o, cb) =>
+        cb(
+          null,
+          JSON.stringify({
+            ok: true,
+            items: [
+              { ProcessId: 101, CommandLine: '"C:\\codex.exe" app-server --listen stdio://' },
+              { ProcessId: 202, CommandLine: '"C:\\codex.exe" exec -' },
+            ],
+          }),
+          ''
+        ),
+    });
+    assert.equal(winBlocked.blocked, true);
+    assert.equal(winBlocked.blockers.length, 1);
+    assert.equal(winBlocked.blockers[0].pid, 202);
+
+    const winCimFailed = await scanCodexBlockers({
+      env,
+      platform: 'win32',
+      powershellBin: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      execFileFn: (_b, _a, _o, cb) =>
+        cb(null, JSON.stringify({ ok: false, error: 'CIM service stopped' }), ''),
+    });
+    assert.equal(winCimFailed.blocked, true);
+    assert.match(winCimFailed.scan_error, /scan failed/i);
+
+    const winMissingCmd = await scanCodexBlockers({
+      env,
+      platform: 'win32',
+      powershellBin: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      execFileFn: (_b, _a, _o, cb) =>
+        cb(null, JSON.stringify({ ok: true, items: [{ ProcessId: 303, CommandLine: null }] }), ''),
+    });
+    assert.equal(winMissingCmd.blocked, true);
+    assert.equal(winMissingCmd.blockers[0].kind, 'unknown_command_line');
+
+    const posixClean = await scanCodexBlockers({
+      env,
+      platform: 'linux',
+      execFileFn: (_b, _a, _o, cb) =>
+        cb(null, '  555 codex           /usr/local/bin/codex app-server --stdio\n  556 node            node mcp-server.mjs\n', ''),
+    });
+    assert.equal(posixClean.blocked, false);
+
+    const posixBlocked = await scanCodexBlockers({
+      env,
+      platform: 'linux',
+      execFileFn: (_b, _a, _o, cb) => cb(null, '  777 codex           codex\n', ''),
+    });
+    assert.equal(posixBlocked.blocked, true);
+
+    const busyJobManager = { listJobs: () => [{ job_id: 'j1', status: 'running' }] };
+    const jobBlocked = await dryRunSwitch({
+      env,
+      targetSlot: 'acc2',
+      jobManager: busyJobManager,
+      platform: 'win32',
+      powershellBin: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      execFileFn: cleanExecWin,
+    });
+    assert.equal(jobBlocked.can_switch, false);
+
+    // Dry-run & stale generation rejection
+    const preview = await dryRunSwitch({
+      env,
+      targetSlot: 'acc2',
+      platform: 'win32',
+      powershellBin: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      execFileFn: cleanExecWin,
+    });
+    assert.equal(preview.can_switch, true);
+    await assert.rejects(
+      () =>
+        switchAccount({
+          env,
+          targetSlot: 'acc2',
+          expectedGeneration: 'stale-gen',
+          platform: 'win32',
+          powershellBin: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+          execFileFn: cleanExecWin,
+        }),
+      /changed since dry-run/i
+    );
+
+    // Set quota latch on acc1 -> switch to acc2 clears latch
+    writeRuntimeState(
+      {
+        auth_fingerprint: `${Math.trunc(fs.statSync(seatAuth).mtimeMs)}:${fs.statSync(seatAuth).size}`,
+        last_quota_hit: { at: new Date().toISOString(), resets_at_ms: null },
+        quota_snapshot: {
+          fetched_at_ms: Date.now(),
+          plan_type: 'team',
+          five_hour: { remaining_percent: 40, resets_at_ms: Date.now() + 3600_000 },
+          weekly: { remaining_percent: 80, resets_at_ms: Date.now() + 86400_000 },
+        },
+      },
+      env
+    );
+
+    const switched = await switchAccount({
+      env,
+      targetSlot: 'acc2',
+      expectedGeneration: preview.generation,
+      platform: 'win32',
+      powershellBin: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      execFileFn: cleanExecWin,
+    });
+    assert.equal(switched.switched, true);
+    assert.equal(switched.from_slot, 'acc1');
+    assert.equal(switched.to_slot, 'acc2');
+    assert.equal(switched.vault.active_slot, 'acc2');
+    assert.equal(switched.vault.seat_email_prefix, 'bob');
+    assert.equal(readRuntimeState(env).last_quota_hit, null);
+
+    // Seat identity mismatch (external login overwrote seat without marker update) -> blocks switch!
+    fs.writeFileSync(seatAuth, makeFakeJwtAuth('charlie@company.com', 'acct-ccc', 'sub-c', 'tok3'), 'utf8');
+    const mismatchStatus = getVaultStatus({ env });
+    assert.equal(mismatchStatus.seat_identity_mismatch, true);
+    const mismatchPreview = await dryRunSwitch({
+      env,
+      targetSlot: 'acc1',
+      platform: 'win32',
+      powershellBin: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      execFileFn: cleanExecWin,
+    });
+    assert.equal(mismatchPreview.can_switch, false);
+
+    // Duplicate identity slot detection blocks switching
+    fs.writeFileSync(path.join(vaultDir, 'auth.acc_dup.json'), acc1Auth, 'utf8');
+    const dupStatus = getVaultStatus({ env });
+    assert.ok(dupStatus.duplicate_identity_slots.includes('acc1'));
+    assert.ok(dupStatus.duplicate_identity_slots.includes('acc_dup'));
+    const dupDry = await dryRunSwitch({
+      env,
+      targetSlot: 'acc1',
+      platform: 'win32',
+      powershellBin: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      execFileFn: cleanExecWin,
+    });
+    assert.equal(dupDry.can_switch, false);
+    fs.rmSync(path.join(vaultDir, 'auth.acc_dup.json'), { force: true });
+
+    // Real journal recovery tests: seat_writing with seat=source rolls back; seat_written with seat=target completes marker
+    const seatInfoNow = getVaultStatus({ env });
+    assert.equal(seatInfoNow.active_slot, 'acc2');
+    const journalPath = path.join(vaultDir, '.switch-journal.json');
+    fs.writeFileSync(seatAuth, acc2Auth, 'utf8');
+    fs.writeFileSync(path.join(codexHome, 'seat-account.txt'), 'acc2', 'utf8');
+    const acc2Digest = JSON.parse(
+      JSON.stringify(
+        (await import('../src/config.mjs')).inspectAuthBuffer(Buffer.from(acc2Auth))
+      )
+    ).identity_digest;
+    const acc1Digest = (await import('../src/config.mjs')).inspectAuthBuffer(Buffer.from(acc1Auth)).identity_digest;
+
+    fs.writeFileSync(
+      journalPath,
+      JSON.stringify({
+        version: 1,
+        stage: 'seat_writing',
+        source_slot: 'acc2',
+        target_slot: 'acc1',
+        source_digest: acc2Digest,
+        target_digest: acc1Digest,
+      }),
+      'utf8'
+    );
+    const rolledBack = await recoverVault({
+      env,
+      platform: 'win32',
+      powershellBin: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      execFileFn: cleanExecWin,
+    });
+    assert.equal(rolledBack.recovered, 'rolled_back_to_source');
+    assert.equal(rolledBack.vault.active_slot, 'acc2');
+    assert.equal(fs.existsSync(journalPath), false);
+
+    // Crash after seat replaced with acc1 while marker still says acc2 -> recoverVault completes marker to acc1
+    fs.writeFileSync(seatAuth, acc1Auth, 'utf8');
+    fs.writeFileSync(
+      journalPath,
+      JSON.stringify({
+        version: 1,
+        stage: 'seat_written',
+        source_slot: 'acc2',
+        target_slot: 'acc1',
+        source_digest: acc2Digest,
+        target_digest: acc1Digest,
+      }),
+      'utf8'
+    );
+    const completedMarker = await recoverVault({
+      env,
+      platform: 'win32',
+      powershellBin: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      execFileFn: cleanExecWin,
+    });
+    assert.equal(completedMarker.recovered, 'completed_target_marker');
+    assert.equal(completedMarker.vault.active_slot, 'acc1');
+    assert.equal(fs.existsSync(journalPath), false);
+
+    // Stale lock recovery + active lock rejection
+    const previewBack = await dryRunSwitch({
+      env,
+      targetSlot: 'acc2',
+      platform: 'win32',
+      powershellBin: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      execFileFn: cleanExecWin,
+    });
+    assert.equal(previewBack.can_switch, true);
+    const lockPath = path.join(vaultDir, '.vault.lock');
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, created_at_ms: Date.now() }), 'utf8');
+    await assert.rejects(
+      () =>
+        switchAccount({
+          env,
+          targetSlot: 'acc2',
+          expectedGeneration: previewBack.generation,
+          platform: 'win32',
+          powershellBin: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+          execFileFn: cleanExecWin,
+        }),
+      /locked by another operation/i
+    );
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: 999999, created_at_ms: Date.now() - 120_000 }),
+      'utf8'
+    );
+    const recoveredLock = await recoverVault({
+      env,
+      platform: 'win32',
+      powershellBin: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      execFileFn: cleanExecWin,
+    });
+    assert.equal(recoveredLock.recovered, 'clean');
+    assert.equal(fs.existsSync(lockPath), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.4 codex-usage preserves same-account JWT refresh latch, discards mid-probe switch/logout, and fails open on unwritable state', async () => {
+  const tmpDir = makeTempDir('cb-usage-race-');
+  try {
+    const codexHome = path.join(tmpDir, 'codex-home');
+    fs.mkdirSync(codexHome, { recursive: true });
+    const authPath = path.join(codexHome, 'auth.json');
+    fs.writeFileSync(authPath, makeFakeJwtAuth('alice@co.com', 'acct-1', 'sub-1', 'v1'), 'utf8');
+
+    const env = {
+      ...process.env,
+      CODEX_HOME: codexHome,
+      CODEX_BRIDGE_STATE_PATH: path.join(tmpDir, 'runtime-state.json'),
+      CODEX_BRIDGE_TEST_MODE: '1',
+      CODEX_BRIDGE_BIN: process.execPath,
+      CODEX_BRIDGE_BIN_ARGS_PREFIX: JSON.stringify([FAKE_CODEX_PATH]),
+      FAKE_CODEX_APP_SERVER_DELAY_MS: '350',
+    };
+
+    const sync1 = syncAuthFingerprint(env);
+    writeRuntimeState(
+      {
+        ...sync1.state,
+        last_quota_hit: { at: new Date().toISOString(), auth_fingerprint: sync1.authFingerprint, resets_at_ms: null },
+      },
+      env
+    );
+
+    // Same account, refreshed token (different mtime/size) -> latch MUST be preserved!
+    fs.writeFileSync(authPath, makeFakeJwtAuth('alice@co.com', 'acct-1', 'sub-1', 'v2-refreshed'), 'utf8');
+    const syncRefreshed = syncAuthFingerprint(env);
+    assert.equal(syncRefreshed.switched, false);
+    assert.ok(syncRefreshed.state.last_quota_hit !== null);
+
+    // Real delayed probe + mid-probe account switch -> result MUST be discarded!
+    invalidateUsageCache();
+    const probePromise = readCodexUsage({ env, forceRefresh: true, timeoutMs: 5000 });
+    await new Promise((r) => setTimeout(r, 80));
+    fs.writeFileSync(authPath, makeFakeJwtAuth('bob@co.com', 'acct-2', 'sub-2', 'v1'), 'utf8');
+    await assert.rejects(() => probePromise, /account changed during usage probe/i);
+
+    // Real delayed probe + mid-probe logout (auth.json deleted) -> result MUST be discarded!
+    invalidateUsageCache();
+    const probeLogoutPromise = readCodexUsage({ env, forceRefresh: true, timeoutMs: 5000 });
+    await new Promise((r) => setTimeout(r, 80));
+    fs.rmSync(authPath, { force: true });
+    await assert.rejects(() => probeLogoutPromise, /account changed during usage probe/i);
+
+    // Unwritable runtime-state directory -> syncAuthFingerprint fails open cleanly in memory
+    const fileAsDir = path.join(tmpDir, 'not-a-dir');
+    fs.writeFileSync(fileAsDir, 'blocker', 'utf8');
+    const unwritableSync = syncAuthFingerprint({
+      CODEX_HOME: codexHome,
+      CODEX_BRIDGE_STATE_PATH: path.join(fileAsDir, 'runtime-state.json'),
+    });
+    assert.equal(unwritableSync.state.auth_fingerprint, 'missing');
+  } finally {
+    invalidateUsageCache();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -1,6 +1,6 @@
-# Codex Bridge (`codex-bridge`)
+# Codex Bridge (`codex-bridge` v0.4.0)
 
-Zero-dependency Local Stdio MCP Server (Node.js >= 20, pure ESM) pairing **Antigravity Orchestrator** with your local **Codex CLI** (`codex exec` / `codex exec resume` / `codex exec review`) in a two-tier peer workflow.
+Zero-runtime-dependency Local Stdio MCP Server & Control Panel (Node.js >= 20, pure ESM) pairing **Antigravity Orchestrator** with your local **Codex CLI** (`codex exec`, `codex exec resume`, `codex exec review`, and `codex app-server`).
 
 ![codex-bridge v0.2.1 architecture](docs/codex-bridge-infographic.png)
 
@@ -8,15 +8,19 @@ Zero-dependency Local Stdio MCP Server (Node.js >= 20, pure ESM) pairing **Antig
 
 ## Features
 
-- **Two-tier model profiles decoupled from `~/.codex/config.toml`**:
-  - `profile: "fast"` *(default)* → `gpt-6.2-sol` (`reasoning_effort: "high"`) for fast second opinions, routine reviews, independent edits/tests, and low-quota offload.
-  - `profile: "deep"` → `gpt-6.2-astra` (`reasoning_effort: "high"`, overrideable to `xhigh`/`ultra`) for major architecture, stubborn bugs, and high-risk reviews.
-  - Changing your interactive model in Codex App / `~/.codex/config.toml` never silently alters `codex-bridge` calls, and every tool response includes the resolved `profile`, `model`, and `reasoning_effort`.
+- **Interactive MCP App Panel (`open_codex_panel`)**: Open from Antigravity's side-pane `+` menu (`aux_pane`) or left sidebar (`global`) to monitor live 5h/weekly quota & read-only reset credits, configure orchestration mode & the **3-Stage Collaboration Flow** (`Design` → `Code` → `Verify`, including Peer `2a`/`2b` presets), manually switch signed-in Codex accounts via Auth Vault, pick models/efforts from `~/.codex/models_cache.json` (or `inherit` from `~/.codex/config.toml`), and manage background jobs & tracked sessions.
+- **Unified Seat Auth Vault (`~/.codex-auth-vault` + `seat-account.txt`)**: Keeps all sessions, memories, skills, and `config.toml` unified in `~/.codex` with **manual 1-click switching** gated by dry-run preview, fail-closed interactive Codex process detection, identity verification, and crash-safe journaling.
+- **5 Orchestration Modes (`peer`, `codex-offload`, `agy-only`, `review-only`, `rescue-only`) + 3-Stage Flow**: Persisted in `%LOCALAPPDATA%\codex-bridge\config.json` (or `~/.local/share/codex-bridge/config.json`) and synced on turn start via a lightweight `PreInvocation` hook (`hooks/sync-config.mjs`).
+- **0ms Pre-flight Quota Guard & Account-Switch Detection**: Checks cached quota state and `auth.json` identity/fingerprint without adding startup latency; preserves latches across same-account JWT refreshes and restores per-account cached quota on switch.
+- **Two-tier model profiles (`fast` / `deep`)**:
+  - `profile: "fast"` *(default)* → `gpt-6.2-sol` (`reasoning_effort: "high"`).
+  - `profile: "deep"` → `gpt-6.2-astra` (`reasoning_effort: "high"`, overrideable to `xhigh`/`ultra`).
 - **Bundled slash skills (`/` commands in Antigravity chat)**:
-  - `/codex-offload` — conserve Gemini quota by delegating most implementation, refactoring, tests, and reviews to Codex CLI with flexible tier/model routing (`fast` for routine work, `deep` upfront for complex/high-risk tasks, or an explicit tier/model like `/codex-offload deep ...`).
-  - `/codex-deep` — start a read-only peer architectural debate or hard-bug diagnosis with GPT-6.2 Astra before editing files, surfacing both perspectives for you to decide.
-  - `/codex-off` — disable all `codex_*` tool calls for the current conversation so Antigravity works 100% solo without consuming Codex quota.
-- **Automatic Codex quota fallback**: If Codex CLI fails with a quota or rate-limit error (`quota_limited: true`), `codex-bridge` flags it so Orchestrator stops calling Codex and finishes the session solo in Antigravity.
+  - `/codex-mode` — inspect or switch mode (`peer`, `offload`, `agy-only`, `review-only`, `rescue-only`), check live quota, or open the settings panel.
+  - `/codex-account` — inspect auth vault slots (read-only) or open the panel for manual 1-click switching.
+  - `/codex-offload` — conserve Gemini quota by delegating implementation, refactoring, tests, and reviews to Codex CLI.
+  - `/codex-deep` — start a read-only peer architectural debate or hard-bug diagnosis with GPT-6.2 Astra.
+  - `/codex-off` — disable all `codex_*` tool calls for the current conversation so Antigravity works 100% solo.
 - **Win-Win peer handoff**: Prompts invite Codex to act as a senior peer engineer — flagging flawed assumptions, edge cases, or cleaner alternatives instead of following one-way commands blindly.
 - **Session model preservation**: Runs `--ephemeral` by default; when `persist_session: true` is used, resuming via `session_id` without specifying `profile`/`model` preserves that tracked session's saved profile/model (and omits `-m` on untracked personal sessions).
 - **Safe isolation modes & Windows process handling**: Defaults to `read-only`; supports `worktree` (`--worktree`) and `workspace-write` (per-`cwd` lock). Passes prompts over `stdin` (`-`), caps output at `<= 8.5 KB`, transitions runs exceeding `145s` to background `job_id`, and kills process trees with `taskkill /T /F`.
@@ -41,7 +45,35 @@ npm --prefix plugins/codex-bridge run install:plugin
 npm --prefix plugins/codex-bridge run doctor
 ```
 
-Then reload or start a new Antigravity conversation so the plugin's MCP server, rules, and slash skills (`/codex-offload`, `/codex-deep`, `/codex-off`) are loaded.
+> **Note:** `ui/dist/panel.html` is pre-built and committed in the repository, so regular users do **not** need `npm install` or `npm run build:ui` (only contributors editing `ui/src/` need dev dependencies).
+
+Then reload Antigravity or start a new conversation so the plugin's MCP server, `PreInvocation` hook, rules, and all 5 bundled slash skills (`/codex-mode`, `/codex-account`, `/codex-offload`, `/codex-deep`, `/codex-off`) are loaded. Open the Control Panel anytime via `/codex-mode panel`, Antigravity's side-pane `+` menu, or the left sidebar.
+
+## Upgrading from Earlier Versions (v0.1 / v0.2 / v0.3 → v0.4.0)
+
+```powershell
+git pull origin main
+npm --prefix plugins/codex-bridge run install:plugin
+npm --prefix plugins/codex-bridge run doctor
+```
+
+1. **Restart the `codex-bridge_cli` MCP server (or reload Antigravity / open a new conversation)** so `hooks.json` (`PreInvocation`), `ui://codex-bridge/panel.html`, and the new slash skills (`/codex-mode`, `/codex-account`) become active.
+2. **Backward compatibility**:
+   - Your existing `~/.codex/` data (sessions, memories, skills, `config.toml`), tracked sessions, and `CODEX_BRIDGE_*` environment variables continue working without manual migration.
+   - `codex_exec` still defaults to `read-only` mode, and zero runtime `node_modules` are copied into the installed plugin directory.
+3. **What's new since v0.2**:
+   - **MCP App Control Panel (`open_codex_panel`)**: live 5h/weekly quota & read-only reset credits, 5 orchestration modes + Visual 3-Stage Collaboration Flow (`Design` → `Code` → `Verify`, Peer `2a`/`2b`), collapsible Codex Accounts switcher, and job/session management.
+   - **0ms Pre-flight Quota Guard & Safe Auth Vault**: instant cached quota + identity checks with `PreInvocation` turn-start state injection and crash-safe manual 1-click account switching.
+
+## Multi-Account Auth Vault Setup (Optional)
+
+Codex Bridge uses a **Unified Seat** model (`~/.codex/auth.json` + `~/.codex/seat-account.txt`) paired with a cross-platform Auth Vault at `~/.codex-auth-vault/auth.<slot>.json` (overrideable via `CODEX_BRIDGE_AUTH_VAULT`), keeping all Codex sessions, memories, and `codex exec resume` history unified under `~/.codex`.
+
+1. **Initialize primary slot (`acc1`)**: Sign in with `codex login`, open `/codex-mode panel`, expand **Codex Accounts**, and click **Initialize Vault** to snapshot your active seat as `acc1`.
+2. **Add additional slots (`acc2`, `acc3`, ...)**: Close any running interactive Codex CLI sessions, sign in to the next account via `codex login`, and save a copy of `~/.codex/auth.json` as `~/.codex-auth-vault/auth.acc2.json` (or move existing `auth.<slot>.json` files into `~/.codex-auth-vault/`).
+3. **Switch manually**: Inspect slots read-only with `/codex-account`, or open `/codex-mode panel` to run a Dry-Run check and confirm a 1-click switch.
+
+> **Safety guarantees:** Switching is strictly manual from the Control Panel (never auto-rotated by the model), fails closed if any interactive `codex` process is active, verifies slot/seat identity and rejects duplicate identities, and uses a crash-safe write journal with a **Recover Interrupted Switch** button if an interruption occurs mid-switch.
 
 ## Installation & Diagnostics Commands
 
@@ -56,21 +88,33 @@ node scripts/install.mjs doctor
 
 # Remove installed plugin from ~/.gemini/config/plugins/codex-bridge
 node scripts/install.mjs uninstall
+
+# Contributors only (when editing ui/src/*): rebuild ui/dist/panel.html
+npm install
+npm run build:ui
 ```
 
 ## MCP Tools (`eager: true`)
 
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
-| `codex_exec` | Run `codex exec` or `codex exec resume` | `cwd` (required abs path), `prompt`, `mode` (`read-only`\|`worktree`\|`workspace-write`), `profile` (`fast`\|`deep`), `model`, `reasoning_effort`, `focus_files`, `context`, `constraints`, `persist_session`, `session_id`, `wait_sec`, `max_runtime_sec`, `max_output_chars` |
-| `codex_review` | Run ephemeral `read-only` review | `cwd` (required Git repo), `uncommitted` / `base` / `commit`, `title`, `prompt`, `profile` (`fast`\|`deep`), `model`, `reasoning_effort`, `wait_sec` |
+| `codex_exec` | Run `codex exec` or `codex exec resume` | `cwd` (required abs path), `prompt`, `mode` (`read-only`\|`worktree`\|`workspace-write`), `profile` (`fast`\|`deep`), `model`, `reasoning_effort`, `focus_files`, `context`, `constraints`, `persist_session`, `session_id`, `bypass_quota_guard`, `wait_sec`, `max_runtime_sec`, `max_output_chars` |
+| `codex_review` | Run ephemeral `read-only` review | `cwd` (required Git repo), `uncommitted` / `base` / `commit`, `title`, `prompt`, `profile` (`fast`\|`deep`), `model`, `reasoning_effort`, `bypass_quota_guard`, `wait_sec` |
 | `codex_job` | Manage background jobs (>145s) | `action` (`wait`\|`status`\|`cancel`\|`list`), `job_id`, `wait_sec` |
 | `codex_session` | Manage bridge-tracked sessions | `action` (`list`\|`archive`\|`delete`), `session_id`, `allow_untracked` |
 
-## Environment Variables
+## Lazy Control Tools & Environment Variables
+
+- `open_codex_panel` — opens the MCP App settings & quota panel (`ui://codex-bridge/panel.html`).
+- `codex_config` — `action` (`get` \| `set` \| `reset`), `mode`, `workflow`, `default_profile`, `profiles`, `quota_policy`, `ui.language`, `include_usage`, `force_refresh`.
+- `codex_account` — read-only vault inspection (`action`: `status` \| `list`).
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
+| `CODEX_BRIDGE_AUTH_VAULT` | `~/.codex-auth-vault` | Cross-platform Auth Vault directory storing `auth.<slot>.json` files. |
+| `CODEX_BRIDGE_CONFIG_PATH` | `%LOCALAPPDATA%\codex-bridge\config.json` | Persistent v0.4.0 orchestrator settings file. |
+| `CODEX_BRIDGE_STATE_PATH` | `%LOCALAPPDATA%\codex-bridge\runtime-state.json` | Persistent quota latch, auth fingerprint, and cached usage snapshot. |
+| `CODEX_BRIDGE_UI_HTML` | `ui/dist/panel.html` | Optional dev override path for live-reloading the MCP App HTML bundle. |
 | `CODEX_BRIDGE_DEFAULT_PROFILE` | `fast` | Default tier when `profile` and `model` are omitted (`fast` or `deep`). |
 | `CODEX_BRIDGE_FAST_MODEL` | `gpt-6.2-sol` | Model slug mapped to `profile: "fast"`. |
 | `CODEX_BRIDGE_FAST_EFFORT` | `high` | Default `reasoning_effort` for `profile: "fast"`. |

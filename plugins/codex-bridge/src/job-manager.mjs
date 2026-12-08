@@ -6,10 +6,22 @@ import {
   MAX_WAIT_SEC,
   getMaxConcurrentJobs,
   isTestMode,
+  isVaultSwitchActive,
   resolveCodexBinary,
 } from './config.mjs';
 import { hasPolicyBlockMarker, startCodexRun } from './codex-runner.mjs';
+import {
+  cancelActiveUsageProbes,
+  invalidateUsageCache,
+  readCodexUsage,
+} from './codex-usage.mjs';
 import { truncateOutput } from './handoff.mjs';
+import { loadOrchestratorConfig } from './orchestrator-config.mjs';
+import {
+  evaluateQuotaGuard,
+  syncAuthFingerprint,
+  updateRuntimeState,
+} from './runtime-state.mjs';
 
 const FINISHED_JOB_TTL_MS = 60 * 60 * 1000;
 const MAX_FINISHED_JOBS = 30;
@@ -42,6 +54,9 @@ export function detectPolicyBlockWarning(stderr, policyBlocked = false) {
 const QUOTA_LIMIT_RE =
   /\b(?:usage\s+limit|rate\s+limit(?:ed)?|quota\s+exceeded|too\s+many\s+requests|insufficient_quota|429)\b/i;
 
+const RESUME_AUTH_MISMATCH_RE =
+  /\b(?:thread|session)\s+not\s+found\b|\b(?:401|403|unauthorized|invalid_auth|authentication)\b/i;
+
 /** Detects Codex CLI quota or rate-limit failures so Orchestrator can switch solo cleanly. */
 export function detectQuotaLimitWarning(stderr = '', output = '') {
   const combined = `${stderr || ''}\n${output || ''}`;
@@ -70,6 +85,7 @@ export class JobManager {
     this.maxTimeoutCancelAttempts = maxTimeoutCancelAttempts;
     this.jobs = new Map();
     this.writeLocks = new Map();
+    this.lastBackgroundUsageRefreshMs = 0;
   }
 
   _countRunning() {
@@ -144,6 +160,49 @@ export class JobManager {
   /** Starts a Codex run and waits up to `spec.wait_sec` before returning a running jobId. */
   async startAndWait(spec) {
     this._pruneFinishedJobs();
+    if (isVaultSwitchActive()) {
+      throw new Error('Codex account switch is in progress; retry once the switch completes.');
+    }
+
+    const authSync = syncAuthFingerprint(this.env);
+    if (authSync.switched) {
+      invalidateUsageCache();
+    }
+
+    if (!spec.bypass_quota_guard) {
+      const { config } = loadOrchestratorConfig(this.env);
+      const guard = evaluateQuotaGuard({
+        config,
+        runtimeState: authSync.state,
+        authFingerprint: authSync.authFingerprint,
+      });
+      if (guard.blocked) {
+        return {
+          status: 'failed',
+          job_id: `guard_${crypto.randomBytes(4).toString('hex')}`,
+          kind: spec.kind,
+          mode: spec.mode,
+          profile: spec.profile,
+          model: spec.model,
+          reasoning_effort: spec.reasoning_effort,
+          cwd: spec.cwd,
+          elapsed_sec: 0,
+          exit_code: null,
+          quota_limited: true,
+          quota_guard_blocked: true,
+          quota_guard: guard.details,
+          warnings: [guard.warning],
+          output: '',
+          truncated: false,
+          error: guard.warning,
+        };
+      }
+    }
+
+    const previousResumedSession =
+      spec.kind === 'exec' && spec.isResume && spec.session_id
+        ? this.sessionStore.getSession?.(spec.session_id) ?? null
+        : null;
 
     const maxJobs = getMaxConcurrentJobs(this.env);
     if (this._countRunning() >= maxJobs) {
@@ -333,6 +392,7 @@ export class JobManager {
             profile: spec.profile,
             model: spec.model,
             reasoning_effort: spec.reasoning_effort,
+            auth_fingerprint: authSync.authFingerprint,
             summary: spec.prompt,
             onlyIfTracked: Boolean(spec.isResume),
           });
@@ -353,6 +413,48 @@ export class JobManager {
         finalStatus === 'failed' ? detectQuotaLimitWarning(res.stderr, output) : null;
       if (quotaWarning) {
         warnings.push(quotaWarning);
+        try {
+          updateRuntimeState((prev) => {
+            const snap = prev.quota_snapshot;
+            const resetsAtMs =
+              snap?.five_hour?.resets_at_ms ?? snap?.weekly?.resets_at_ms ?? null;
+            return {
+              ...prev,
+              auth_fingerprint: authSync.authFingerprint,
+              last_quota_hit: {
+                at: new Date().toISOString(),
+                auth_fingerprint: authSync.authFingerprint,
+                reason: quotaWarning,
+                resets_at_ms: resetsAtMs,
+              },
+            };
+          }, this.env);
+        } catch {
+          // fail-open
+        }
+      }
+      if (
+        spec.kind === 'exec' &&
+        spec.isResume &&
+        finalStatus === 'failed' &&
+        RESUME_AUTH_MISMATCH_RE.test(`${res.stderr || ''}\n${output || ''}`) &&
+        (authSync.switched ||
+          (previousResumedSession?.auth_fingerprint &&
+            previousResumedSession.auth_fingerprint !== authSync.authFingerprint))
+      ) {
+        warnings.push(
+          'Codex resume failed after a Codex account switch. Start a fresh Codex session on the currently signed-in account instead of resuming the previous account session_id.'
+        );
+      }
+      if (
+        finalStatus === 'completed' &&
+        (!isTestMode(this.env) || Boolean(this.env?.CODEX_BRIDGE_USAGE_MOCK_FILE?.trim()))
+      ) {
+        const nowMs = Date.now();
+        if (nowMs - this.lastBackgroundUsageRefreshMs >= 60_000) {
+          this.lastBackgroundUsageRefreshMs = nowMs;
+          void readCodexUsage({ env: this.env, forceRefresh: true }).catch(() => {});
+        }
       }
       if (res.worktreeWarning) {
         warnings.push(res.worktreeWarning);
@@ -601,5 +703,6 @@ export class JobManager {
     if (pendingCancels.length > 0) {
       await raceReferencedTimeout(Promise.allSettled(pendingCancels), graceMs);
     }
+    await cancelActiveUsageProbes();
   }
 }

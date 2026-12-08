@@ -14,6 +14,11 @@ import {
   isTestMode,
   resolveGitBinary,
 } from './config.mjs';
+import {
+  INHERIT_SENTINEL,
+  loadOrchestratorConfig,
+  validateAndNormalizeConfig,
+} from './orchestrator-config.mjs';
 
 export { ALLOWED_PROFILES };
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -170,13 +175,31 @@ function validateModelAndEffort(raw, env, { isResume = false, resumedSession = n
   }
 
   const cfg = getProfileConfig(env);
+  const { config: userCfg, hasUserConfig } = loadOrchestratorConfig(env);
+
+  const resolveTier = (tier) => {
+    if (hasUserConfig) {
+      const target = userCfg.profiles[tier];
+      const model =
+        target.model === INHERIT_SENTINEL
+          ? null
+          : assertModelSlug(target.model, `"${tier}" model`);
+      const effort =
+        target.reasoning_effort === INHERIT_SENTINEL
+          ? null
+          : assertEffortSlug(target.reasoning_effort, `"${tier}" effort`);
+      return { model, effort };
+    }
+    const target = cfg[tier];
+    return {
+      model: assertModelSlug(target.model, `"${tier}" model`),
+      effort: assertEffortSlug(target.reasoning_effort, `"${tier}" effort`),
+    };
+  };
 
   if (explicitModel) {
     const resolvedEffort =
-      explicitEffort ??
-      (explicitProfile
-        ? assertEffortSlug(cfg[explicitProfile].reasoning_effort, `"${explicitProfile}" effort`)
-        : null);
+      explicitEffort ?? (explicitProfile ? resolveTier(explicitProfile).effort : null);
     return {
       profile: 'custom',
       model: explicitModel,
@@ -185,12 +208,11 @@ function validateModelAndEffort(raw, env, { isResume = false, resumedSession = n
   }
 
   if (explicitProfile) {
-    const target = cfg[explicitProfile];
+    const resolved = resolveTier(explicitProfile);
     return {
       profile: explicitProfile,
-      model: assertModelSlug(target.model, `"${explicitProfile}" model`),
-      reasoning_effort:
-        explicitEffort ?? assertEffortSlug(target.reasoning_effort, `"${explicitProfile}" effort`),
+      model: resolved.model,
+      reasoning_effort: explicitEffort ?? resolved.effort,
     };
   }
 
@@ -213,6 +235,16 @@ function validateModelAndEffort(raw, env, { isResume = false, resumedSession = n
       profile: 'inherited',
       model: null,
       reasoning_effort: explicitEffort ?? savedEffort,
+    };
+  }
+
+  if (hasUserConfig) {
+    const defaultTier = userCfg.default_profile;
+    const resolved = resolveTier(defaultTier);
+    return {
+      profile: defaultTier,
+      model: resolved.model,
+      reasoning_effort: explicitEffort ?? resolved.effort,
     };
   }
 
@@ -324,6 +356,10 @@ export function validateExecInput(raw, env = process.env, options = {}) {
   if (raw.persist_session !== undefined && typeof raw.persist_session !== 'boolean') {
     throw new Error('"persist_session" must be a boolean.');
   }
+  if (raw.bypass_quota_guard !== undefined && typeof raw.bypass_quota_guard !== 'boolean') {
+    throw new Error('"bypass_quota_guard" must be a boolean.');
+  }
+  const bypass_quota_guard = raw.bypass_quota_guard === true;
   const isResume = Boolean(session_id);
   const persist_session = isResume ? true : Boolean(raw.persist_session ?? false);
 
@@ -348,6 +384,7 @@ export function validateExecInput(raw, env = process.env, options = {}) {
     session_id,
     isResume,
     persist_session,
+    bypass_quota_guard,
     profile,
     model,
     reasoning_effort,
@@ -394,6 +431,11 @@ export function validateReviewInput(raw, env = process.env) {
     uncommitted = true;
   }
 
+  if (raw.bypass_quota_guard !== undefined && typeof raw.bypass_quota_guard !== 'boolean') {
+    throw new Error('"bypass_quota_guard" must be a boolean.');
+  }
+  const bypass_quota_guard = raw.bypass_quota_guard === true;
+
   const { profile, model, reasoning_effort } = validateModelAndEffort(raw, env);
   const { wait_sec, max_runtime_sec, max_output_chars } = validateTimingAndBudget(raw, env);
 
@@ -408,6 +450,7 @@ export function validateReviewInput(raw, env = process.env) {
     commit,
     title,
     prompt,
+    bypass_quota_guard,
     profile,
     model,
     reasoning_effort,
@@ -415,4 +458,51 @@ export function validateReviewInput(raw, env = process.env) {
     max_runtime_sec,
     max_output_chars,
   };
+}
+
+/** Validates arguments for the `codex_config` MCP tool. */
+export function validateConfigToolInput(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Tool arguments must be a JSON object.');
+  }
+  const action = typeof raw.action === 'string' ? raw.action.trim() : '';
+  if (!['get', 'set', 'reset'].includes(action)) {
+    throw new Error('Invalid "action": must be "get", "set", or "reset".');
+  }
+  if (raw.include_usage !== undefined && typeof raw.include_usage !== 'boolean') {
+    throw new Error('"include_usage" must be a boolean.');
+  }
+  if (raw.force_refresh !== undefined && typeof raw.force_refresh !== 'boolean') {
+    throw new Error('"force_refresh" must be a boolean.');
+  }
+  const patch = {};
+  for (const key of ['mode', 'default_profile', 'profiles', 'quota_policy', 'workflow', 'ui']) {
+    if (raw[key] !== undefined) {
+      patch[key] = raw[key];
+    }
+  }
+  if (action === 'set') {
+    if (Object.keys(patch).length === 0) {
+      throw new Error('codex_config action="set" requires at least one setting to update.');
+    }
+    validateAndNormalizeConfig(patch);
+  }
+  return {
+    action,
+    patch,
+    include_usage: raw.include_usage === true,
+    force_refresh: raw.force_refresh === true,
+  };
+}
+
+/** Validates read-only arguments for the `codex_account` MCP tool. */
+export function validateAccountToolInput(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Tool arguments must be a JSON object.');
+  }
+  const action = typeof raw.action === 'string' ? raw.action.trim() : '';
+  if (!['status', 'list'].includes(action)) {
+    throw new Error('Invalid "action": codex_account is read-only ("status" or "list"). Use the Codex Bridge Panel to switch accounts manually.');
+  }
+  return { action };
 }

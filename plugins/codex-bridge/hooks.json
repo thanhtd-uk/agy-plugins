@@ -1,0 +1,11 @@
+{
+  "codex-bridge-sync": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/sync-config.mjs",
+        "timeout": 3
+      }
+    ]
+  }
+}

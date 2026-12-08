@@ -1,15 +1,15 @@
-# Codex Bridge (`codex_exec`, `codex_review`, `codex_job`, `codex_session`)
+# Codex Bridge (`codex_exec`, `codex_review`, `codex_job`, `codex_session`, `codex_config`, `codex_account`, `open_codex_panel`)
 
-Pair with Codex CLI as peer engineers (win-win):
-- **Gemini (Navigator)**: holds intent, picks `focus_files`, runs tests outside Windows sandbox.
-- **Codex (Senior Peer)**: owns scoped work/review, challenges weak assumptions, flags cleaner paths/edge cases.
-- **Goal-first handoff**: pass `cwd`, `focus_files`, goal, constraints in lean English; no micromanagement. Adopt valid pushback or show both trade-offs to user.
+Pair with Codex CLI as peer engineers:
+- **Gemini (Navigator)**: owns intent, picks `focus_files`, runs local tests/builds outside Windows sandbox.
+- **Codex (Senior Peer)**: owns scoped work/review, challenges assumptions, flags cleaner paths/edge cases.
+- **Goal-first handoff**: pass abs `cwd`, `focus_files`, goal, and constraints in lean English. Adopt valid pushback or show trade-offs.
 
-## Profiles (decoupled from `~/.codex/config.toml`; default `high` effort)
-- **`profile: "fast"` (default, GPT-6.2 Sol)**: quick second opinions, routine reviews/edits/tests, fast offload.
-- **`profile: "deep"` (GPT-6.2 Astra; `xhigh`/`ultra` for hardest bugs)**: major architecture, `/codex-deep`, after 1-2 failed fixes, high-risk work.
+## Modes, Flow & Precedence
+- Follow `[codex-bridge state]` & `Flow:` from `PreInvocation` when injected (`peer`, `codex-offload`, `review-only`, `rescue-only`, `agy-only`).
+- **Latest explicit user action wins**: `/codex-off`, `/codex-offload`, `/codex-deep`, `/codex-mode`, or UI panel changes override earlier state.
+- **Profiles**: `fast` (default, GPT-6.2 Sol) for routine tasks/reviews; `deep` (GPT-6.2 Astra; `xhigh`/`ultra` for hard bugs) for architecture/high-risk work.
 
-## Modes, Slash Skills & Fallback
-- **Skills**: `/codex-offload` (offload work to Codex: `fast` routine, `deep` complex/requested; `workspace-write` routine / `worktree` risky), `/codex-deep` (read-only Astra debate), `/codex-off` (solo AGY, no `codex_*`).
-- **Quota fallback**: if `quota_limited: true`, tell user briefly and continue solo in AGY without retrying.
-- **Safety & sessions**: default `read-only`; `worktree` needs HEAD commit (resume via `worktree.path` + `workspace-write`). Cap reviews at 1-2 rounds; default ephemeral; `persist_session: true` only for loops; wait >145s via `codex_job`.
+## Safety, Quota & Accounts
+- If `quota_limited: true` (or `quota=limited`), tell user briefly, do not retry Codex, and finish solo in AGY (or let user switch manually via `/codex-account` / Panel).
+- Default `read-only`; `worktree` requires Git `HEAD`. Cap reviews at 1-2 rounds; default ephemeral; `persist_session: true` only for loops; wait >145s via `codex_job`.

@@ -1,8 +1,8 @@
 {
   "name": "codex-bridge",
   "displayName": "Codex Bridge",
-  "version": "0.2.1",
-  "description": "Local Stdio MCP bridge pairing Antigravity Orchestrator with Codex CLI across fast (GPT-6.2 Sol) and deep (GPT-6.2 Astra) tiers for peer collaboration, offload, and code reviews.",
+  "version": "0.4.0",
+  "description": "Local Stdio MCP bridge & Control Panel pairing Antigravity Orchestrator with Codex CLI across fast/deep tiers, 3-stage workflow flow, live quota guard, and safe manual Auth Vault switching.",
   "logo": "assets/logo.png",
   "author": {
     "name": "cfotel2604",
@@ -11,8 +11,8 @@
   "homepage": "https://github.com/thanhtd-uk/agy-plugins",
   "repository": "https://github.com/thanhtd-uk/agy-plugins",
   "suggestedPrompts": [
+    "Open the Codex Bridge panel to check live 5h/weekly quota and configure orchestration mode",
     "Run a quick Codex (Sol fast profile) code review on uncommitted changes in this repository",
-    "Ask Codex (Astra deep profile) to critique the architecture of this module in read-only mode",
     "/codex-offload Offload execution to Codex (fast/deep or custom model) while Gemini plans and verifies"
   ]
 }

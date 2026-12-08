@@ -5,11 +5,16 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   DEFAULT_PROFILE,
+  getAuthFingerprint,
+  getConfigPath,
   getDefaultModel,
   getProfileConfig,
+  getRuntimeStatePath,
   getSessionLedgerPath,
   resolveCodexBinary,
 } from '../src/config.mjs';
+import { INHERIT_SENTINEL, loadOrchestratorConfig } from '../src/orchestrator-config.mjs';
+import { getVaultStatus } from '../src/account-vault.mjs';
 import { EFFORT_RE, MODEL_RE } from '../src/validation.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -22,12 +27,15 @@ const RUNTIME_ITEMS = [
   'mcp_config.json',
   'package.json',
   'README.md',
+  'hooks.json',
   'assets',
+  'hooks',
   'rules',
   'skills',
   'src',
 ];
-const BUNDLED_SKILLS = ['codex-offload', 'codex-off', 'codex-deep'];
+const BUNDLED_SKILLS = ['codex-offload', 'codex-off', 'codex-deep', 'codex-mode', 'codex-account'];
+const MAX_UI_PANEL_BYTES = 10 * 1024 * 1024;
 
 function parseArgs(argv) {
   const cmd = argv[0] || 'doctor';
@@ -210,7 +218,7 @@ export function validateInstallTarget(srcRoot, dstRoot) {
 export function copyRuntimeFiles(srcRoot, dstRoot) {
   validateInstallTarget(srcRoot, dstRoot);
   fs.mkdirSync(dstRoot, { recursive: true });
-  const allowed = new Set(RUNTIME_ITEMS);
+  const allowed = new Set([...RUNTIME_ITEMS, 'ui']);
   for (const existing of fs.readdirSync(dstRoot, { withFileTypes: true })) {
     if (!allowed.has(existing.name)) {
       fs.rmSync(path.join(dstRoot, existing.name), { recursive: true, force: true });
@@ -230,6 +238,24 @@ export function copyRuntimeFiles(srcRoot, dstRoot) {
       fs.copyFileSync(src, dst);
     }
   }
+
+  const srcUiDist = path.join(srcRoot, 'ui', 'dist');
+  const srcPanel = path.join(srcUiDist, 'panel.html');
+  if (!fs.existsSync(srcPanel)) {
+    throw new Error(`Missing built UI panel: ${srcPanel}. Run "npm run build:ui" first.`);
+  }
+  const dstUiDir = path.join(dstRoot, 'ui');
+  removeLinkIfPresent(dstUiDir);
+  if (fs.existsSync(dstUiDir) && !fs.lstatSync(dstUiDir).isDirectory()) {
+    fs.rmSync(dstUiDir, { recursive: true, force: true });
+  }
+  fs.mkdirSync(dstUiDir, { recursive: true });
+  for (const existing of fs.readdirSync(dstUiDir, { withFileTypes: true })) {
+    if (existing.name !== 'dist' || existing.isSymbolicLink()) {
+      fs.rmSync(path.join(dstUiDir, existing.name), { recursive: true, force: true });
+    }
+  }
+  syncDir(srcUiDist, path.join(dstUiDir, 'dist'));
 }
 
 function cmdInstall(target) {
@@ -286,6 +312,19 @@ function cmdDoctor(target) {
   console.log(`Source rules/AGENTS.md: ${rulesBytes} bytes (${rulesBytes < 1536 ? 'OK <1.5KB' : 'TOO LARGE'})`);
   if (rulesBytes >= 1536) healthy = false;
 
+  const hasHooksJson = fs.existsSync(path.join(PLUGIN_ROOT, 'hooks.json'));
+  const hasSyncHook = fs.existsSync(path.join(PLUGIN_ROOT, 'hooks', 'sync-config.mjs'));
+  const srcPanelPath = path.join(PLUGIN_ROOT, 'ui', 'dist', 'panel.html');
+  const hasSrcPanel = fs.existsSync(srcPanelPath);
+  const srcPanelBytes = hasSrcPanel ? fs.statSync(srcPanelPath).size : 0;
+  console.log(`Source hooks.json & sync-config.mjs: ${hasHooksJson && hasSyncHook ? 'present' : 'MISSING'}`);
+  console.log(
+    `Source ui/dist/panel.html: ${hasSrcPanel && srcPanelBytes > 0 && srcPanelBytes <= MAX_UI_PANEL_BYTES ? `${(srcPanelBytes / 1024).toFixed(1)} KB (OK)` : 'MISSING/INVALID'}`
+  );
+  if (!hasHooksJson || !hasSyncHook || !hasSrcPanel || srcPanelBytes === 0 || srcPanelBytes > MAX_UI_PANEL_BYTES) {
+    healthy = false;
+  }
+
   for (const skillName of BUNDLED_SKILLS) {
     const skillPath = path.join(PLUGIN_ROOT, 'skills', skillName, 'SKILL.md');
     const hasSkill = fs.existsSync(skillPath);
@@ -295,18 +334,25 @@ function cmdDoctor(target) {
 
   try {
     const profiles = getProfileConfig();
+    const { config: orchConfig, hasUserConfig } = loadOrchestratorConfig();
     const legacy = getDefaultModel();
     const invalidSlugs = [];
     if (!MODEL_RE.test(profiles.fast.model)) invalidSlugs.push(`fast.model="${profiles.fast.model}"`);
     if (!EFFORT_RE.test(profiles.fast.reasoning_effort)) invalidSlugs.push(`fast.effort="${profiles.fast.reasoning_effort}"`);
     if (!MODEL_RE.test(profiles.deep.model)) invalidSlugs.push(`deep.model="${profiles.deep.model}"`);
     if (!EFFORT_RE.test(profiles.deep.reasoning_effort)) invalidSlugs.push(`deep.effort="${profiles.deep.reasoning_effort}"`);
+    for (const tier of ['fast', 'deep']) {
+      const m = orchConfig.profiles[tier].model;
+      const e = orchConfig.profiles[tier].reasoning_effort;
+      if (m !== INHERIT_SENTINEL && !MODEL_RE.test(m)) invalidSlugs.push(`config.${tier}.model="${m}"`);
+      if (e !== INHERIT_SENTINEL && !EFFORT_RE.test(e)) invalidSlugs.push(`config.${tier}.effort="${e}"`);
+    }
     if (legacy && !MODEL_RE.test(legacy)) invalidSlugs.push(`CODEX_BRIDGE_MODEL="${legacy}"`);
     if (invalidSlugs.length > 0) {
       throw new Error(`Invalid slug(s): ${invalidSlugs.join(', ')}`);
     }
     console.log(
-      `Profiles: default=${profiles.defaultProfile || DEFAULT_PROFILE} | fast=${profiles.fast.model} (${profiles.fast.reasoning_effort}) | deep=${profiles.deep.model} (${profiles.deep.reasoning_effort})${legacy ? ` | CODEX_BRIDGE_MODEL=${legacy}` : ''}`
+      `Orchestrator: mode=${orchConfig.mode} (${hasUserConfig ? 'user config.json' : 'defaults'}) | default=${orchConfig.default_profile} | fast=${orchConfig.profiles.fast.model}(${orchConfig.profiles.fast.reasoning_effort}) | deep=${orchConfig.profiles.deep.model}(${orchConfig.profiles.deep.reasoning_effort})${legacy ? ` | CODEX_BRIDGE_MODEL=${legacy}` : ''}`
     );
   } catch (err) {
     console.error(`Profile config: FAIL (${err.message})`);
@@ -327,6 +373,11 @@ function cmdDoctor(target) {
       console.log(`Installed skill /${skillName}: ${installedSkill ? 'present' : 'MISSING'}`);
       if (!installedSkill) healthy = false;
     }
+    const dstHooks = fs.existsSync(path.join(target, 'hooks.json')) && fs.existsSync(path.join(target, 'hooks', 'sync-config.mjs'));
+    const dstPanel = fs.existsSync(path.join(target, 'ui', 'dist', 'panel.html'));
+    const dstNodeModules = fs.existsSync(path.join(target, 'node_modules'));
+    console.log(`Installed hooks & UI bundle: ${dstHooks && dstPanel && !dstNodeModules ? 'OK (zero node_modules)' : 'INVALID'}`);
+    if (!dstHooks || !dstPanel || dstNodeModules) healthy = false;
     const dstVal = runAgyValidate(target);
     console.log(
       `Installed strict validate: ${dstVal.skipped ? 'SKIPPED' : dstVal.ok ? 'PASS' : 'FAIL'}`
@@ -334,6 +385,17 @@ function cmdDoctor(target) {
     if (!dstVal.ok) healthy = false;
   }
 
+  try {
+    const vault = getVaultStatus();
+    console.log(
+      `Auth vault: ${vault.initialized ? `initialized (active=${vault.active_slot}, slots=${vault.slots.length})` : `uninitialized (${vault.slots.length} slot(s) found)`}`
+    );
+  } catch (err) {
+    console.log(`Auth vault: WARN (${err instanceof Error ? err.message : String(err)})`);
+  }
+  console.log(`Auth fingerprint: ${getAuthFingerprint()}`);
+  console.log(`Config path: ${getConfigPath()}`);
+  console.log(`Runtime state path: ${getRuntimeStatePath()}`);
   console.log(`Session ledger path: ${getSessionLedgerPath()}`);
   if (!healthy) {
     process.exitCode = 1;

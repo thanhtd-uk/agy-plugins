@@ -1,6 +1,21 @@
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+export const PLUGIN_ROOT = path.resolve(__dirname, '..');
+
+let vaultSwitchActive = false;
+export function isVaultSwitchActive() {
+  return vaultSwitchActive;
+}
+export function setVaultSwitchActive(active) {
+  vaultSwitchActive = Boolean(active);
+}
 
 export const DEFAULT_WAIT_SEC = 145;
 export const MAX_WAIT_SEC = 150;
@@ -67,18 +82,403 @@ export function getProfileConfig(env = process.env) {
   };
 }
 
+/** Returns true when env points to a real user data-directory environment. */
+export function hasDataDirEnv(env = process.env) {
+  if (env === process.env) return true;
+  if (!env || typeof env !== 'object') return false;
+  return Boolean(
+    env.LOCALAPPDATA?.trim() ||
+      env.HOME?.trim() ||
+      env.USERPROFILE?.trim() ||
+      env.XDG_DATA_HOME?.trim()
+  );
+}
+
+/** Returns the persistent data directory for codex-bridge (`%LOCALAPPDATA%\codex-bridge` or `~/.local/share/codex-bridge`). */
+export function getBridgeDataDir(env = process.env) {
+  const localAppData = env?.LOCALAPPDATA?.trim();
+  const xdgDataHome = env?.XDG_DATA_HOME?.trim();
+  const home = env?.HOME?.trim() || env?.USERPROFILE?.trim() || os.homedir();
+  const baseDir =
+    localAppData ||
+    (process.platform === 'win32'
+      ? path.join(home, 'AppData', 'Local')
+      : xdgDataHome || path.join(home, '.local', 'share'));
+  return path.join(baseDir, 'codex-bridge');
+}
+
 /** Returns the file path for the bridge-owned session ledger. */
 export function getSessionLedgerPath(env = process.env) {
   const override = env.CODEX_BRIDGE_SESSION_STORE?.trim();
   if (override) {
     return path.resolve(override);
   }
-  const baseDir =
-    env.LOCALAPPDATA ||
-    (process.platform === 'win32'
-      ? path.join(os.homedir(), 'AppData', 'Local')
-      : path.join(os.homedir(), '.local', 'share'));
-  return path.join(baseDir, 'codex-bridge', 'sessions.json');
+  return path.join(getBridgeDataDir(env), 'sessions.json');
+}
+
+/** Returns CODEX_HOME directory path (`env.CODEX_HOME` or `~/.codex`). */
+export function getCodexHome(env = process.env) {
+  const override = env?.CODEX_HOME?.trim();
+  if (override) {
+    return path.resolve(override);
+  }
+  const home = env?.HOME?.trim() || env?.USERPROFILE?.trim() || os.homedir();
+  return path.join(home, '.codex');
+}
+
+/**
+ * Returns the persistent orchestrator config.json path, or null when isolated
+ * (synthetic `{}` env or `CODEX_BRIDGE_TEST_MODE=1` without `CODEX_BRIDGE_CONFIG_PATH`).
+ */
+export function getConfigPath(env = process.env) {
+  const override = env?.CODEX_BRIDGE_CONFIG_PATH?.trim();
+  if (override) {
+    return path.resolve(override);
+  }
+  if (!hasDataDirEnv(env) || isTestMode(env)) {
+    return null;
+  }
+  return path.join(getBridgeDataDir(env), 'config.json');
+}
+
+/**
+ * Returns the persistent runtime-state.json path, or null when isolated
+ * (synthetic `{}` env or `CODEX_BRIDGE_TEST_MODE=1` without `CODEX_BRIDGE_STATE_PATH`).
+ */
+export function getRuntimeStatePath(env = process.env) {
+  const override = env?.CODEX_BRIDGE_STATE_PATH?.trim();
+  if (override) {
+    return path.resolve(override);
+  }
+  if (!hasDataDirEnv(env) || isTestMode(env)) {
+    return null;
+  }
+  return path.join(getBridgeDataDir(env), 'runtime-state.json');
+}
+
+/** Returns the path to the self-contained MCP App HTML bundle. */
+export function getUiPanelPath(env = process.env) {
+  const override = env?.CODEX_BRIDGE_UI_HTML?.trim();
+  if (override) {
+    return path.resolve(override);
+  }
+  return path.resolve(PLUGIN_ROOT, 'ui', 'dist', 'panel.html');
+}
+
+/** Returns the auth vault directory (`env.CODEX_BRIDGE_AUTH_VAULT` or `~/.codex-auth-vault`). */
+export function getAuthVaultPath(env = process.env) {
+  const override = env?.CODEX_BRIDGE_AUTH_VAULT?.trim();
+  if (override) {
+    return path.resolve(override);
+  }
+  const home = env?.HOME?.trim() || env?.USERPROFILE?.trim() || os.homedir();
+  return path.join(home, '.codex-auth-vault');
+}
+
+/** Returns the active seat auth.json path (`<codexHome>/auth.json`). */
+export function getSeatAuthPath(env = process.env) {
+  return path.join(getCodexHome(env), 'auth.json');
+}
+
+/** Returns the active seat marker path (`<codexHome>/seat-account.txt`). */
+export function getSeatMarkerPath(env = process.env) {
+  return path.join(getCodexHome(env), 'seat-account.txt');
+}
+
+/** Rejects symbolic links / junctions before reading or writing sensitive auth files. */
+export function assertNotSymlink(filePath) {
+  let st;
+  try {
+    st = fs.lstatSync(filePath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false;
+    throw err;
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing symlink/junction at sensitive path: ${path.basename(filePath)}`);
+  }
+  return true;
+}
+
+/** Verifies parent directory and leaf file are not symlinks/junctions. */
+export function assertSafeAuthContainer(filePath) {
+  const dir = path.dirname(filePath);
+  assertNotSymlink(dir);
+  return assertNotSymlink(filePath);
+}
+
+/**
+ * Derives non-secret identity metadata from an already-read auth.json Buffer and stat,
+ * ensuring verification and commit operate on the exact same bytes.
+ */
+export function inspectAuthBuffer(buf, st = null) {
+  const fileDigest = crypto.createHash('sha256').update(buf).digest('hex');
+  const hash8 = fileDigest.slice(0, 8).toUpperCase();
+  const size = st ? st.size : buf.length;
+  const mtimeMs = st ? Math.trunc(st.mtimeMs) : 0;
+  const authFingerprint = st ? `${mtimeMs}:${size}` : 'missing';
+
+  let authKind = 'unknown';
+  let emailPrefix = null;
+  let identityDigest = `raw:${fileDigest.slice(0, 32)}`;
+  let accessExpMs = null;
+
+  try {
+    const parsed = JSON.parse(buf.toString('utf8'));
+    if (parsed && typeof parsed === 'object') {
+      const idToken = parsed?.tokens?.id_token;
+      const accessToken = parsed?.tokens?.access_token;
+      if (typeof idToken === 'string' && idToken.includes('.')) {
+        authKind = 'chatgpt_jwt';
+        const parts = idToken.split('.');
+        if (parts.length >= 2) {
+          const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+          const email = typeof payload?.email === 'string' ? payload.email.trim().toLowerCase() : '';
+          if (email && email.includes('@')) {
+            emailPrefix = email.split('@')[0].trim().slice(0, 40) || null;
+          }
+          const authClaims =
+            payload?.['https://api.openai.com/auth'] &&
+            typeof payload['https://api.openai.com/auth'] === 'object'
+              ? payload['https://api.openai.com/auth']
+              : null;
+          const acctId =
+            typeof authClaims?.chatgpt_account_id === 'string'
+              ? authClaims.chatgpt_account_id.trim()
+              : '';
+          const sub = typeof payload?.sub === 'string' ? payload.sub.trim() : '';
+          if (acctId || sub || email) {
+            identityDigest = crypto
+              .createHash('sha256')
+              .update(`chatgpt_jwt:${acctId}|${sub}|${email}`)
+              .digest('hex')
+              .slice(0, 32);
+          }
+        }
+        if (typeof accessToken === 'string' && accessToken.includes('.')) {
+          const aParts = accessToken.split('.');
+          if (aParts.length >= 2) {
+            const aPayload = JSON.parse(Buffer.from(aParts[1], 'base64url').toString('utf8'));
+            const expSec = Number(aPayload?.exp);
+            if (Number.isFinite(expSec) && expSec > 0) {
+              accessExpMs = expSec * 1000;
+            }
+          }
+        }
+      } else if (typeof parsed.OPENAI_API_KEY === 'string' && parsed.OPENAI_API_KEY.trim()) {
+        authKind = 'api_key';
+        identityDigest = crypto
+          .createHash('sha256')
+          .update(`api_key:${parsed.OPENAI_API_KEY.trim()}`)
+          .digest('hex')
+          .slice(0, 32);
+      }
+    }
+  } catch {
+    // Non-JSON or malformed token payload falls back to raw file digest.
+  }
+
+  return {
+    exists: true,
+    size,
+    mtime_ms: mtimeMs,
+    auth_fingerprint: authFingerprint,
+    hash8,
+    file_digest: fileDigest,
+    identity_digest: identityDigest,
+    auth_kind: authKind,
+    email_prefix: emailPrefix,
+    access_exp_ms: accessExpMs,
+  };
+}
+
+/**
+ * Inspects an auth.json file for non-secret metadata only (hash8, identity_digest,
+ * email_prefix, access_exp_ms). Never returns raw tokens, full email, or accountId.
+ */
+export function inspectAuthFile(filePath) {
+  const empty = {
+    exists: false,
+    size: 0,
+    mtime_ms: 0,
+    auth_fingerprint: 'missing',
+    hash8: null,
+    file_digest: null,
+    identity_digest: null,
+    auth_kind: 'missing',
+    email_prefix: null,
+    access_exp_ms: null,
+  };
+  if (!filePath || !assertSafeAuthContainer(filePath)) {
+    return empty;
+  }
+  let st;
+  try {
+    st = fs.statSync(filePath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return empty;
+    throw err;
+  }
+  if (!st.isFile()) {
+    return empty;
+  }
+
+  const buf = fs.readFileSync(filePath);
+  return inspectAuthBuffer(buf, st);
+}
+
+/** Returns non-secret identity & metadata of the current seat auth.json. */
+export function getSeatIdentity(env = process.env) {
+  try {
+    return inspectAuthFile(getSeatAuthPath(env));
+  } catch {
+    return {
+      exists: false,
+      size: 0,
+      mtime_ms: 0,
+      auth_fingerprint: 'missing',
+      hash8: null,
+      file_digest: null,
+      identity_digest: null,
+      auth_kind: 'missing',
+      email_prefix: null,
+      access_exp_ms: null,
+    };
+  }
+}
+
+/**
+ * Computes a metadata-only fingerprint (`mtimeMs:size`) of `~/.codex/auth.json`
+ * via `statSync` without ever opening or reading secret token contents.
+ */
+export function getAuthFingerprint(env = process.env) {
+  const authPath = path.join(getCodexHome(env), 'auth.json');
+  try {
+    const st = fs.statSync(authPath);
+    if (!st.isFile()) return 'missing';
+    return `${Math.trunc(st.mtimeMs)}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+function syncSleepMs(ms) {
+  if (ms <= 0) return;
+  try {
+    const buf = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(buf, 0, 0, ms);
+  } catch {
+    // Fallback if SharedArrayBuffer is unavailable in restricted contexts.
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // spin
+    }
+  }
+}
+
+function applyPrivateWindowsAcl(targetPath) {
+  if (process.platform !== 'win32') return;
+  const icacls = resolveWindowsSystem32Binary(['icacls.exe']);
+  if (!icacls) return;
+  try {
+    const username = os.userInfo().username;
+    if (!username) return;
+    execFileSync(icacls, [targetPath, '/inheritance:r', '/grant:r', `${username}:(F)`], {
+      windowsHide: true,
+      timeout: 3000,
+      stdio: 'ignore',
+    });
+  } catch {
+    // Best-effort ACL tightening; never crash if userInfo/icacls unavailable in restricted sandbox.
+  }
+}
+
+function atomicWriteSync(
+  filePath,
+  content,
+  { dirMode = undefined, fileMode = undefined, exclusiveTemp = false, privateAcl = false } = {}
+) {
+  const dir = path.dirname(filePath);
+  const dirExisted = fs.existsSync(dir);
+  fs.mkdirSync(dir, { recursive: true, ...(dirMode !== undefined ? { mode: dirMode } : {}) });
+  assertSafeAuthContainer(filePath);
+  if (privateAcl && !dirExisted) {
+    applyPrivateWindowsAcl(dir);
+  }
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  const retryDelays = [15, 30, 60];
+  try {
+    if (exclusiveTemp) {
+      const fd = fs.openSync(tmpPath, 'wx', fileMode ?? 0o600);
+      try {
+        if (privateAcl) {
+          applyPrivateWindowsAcl(tmpPath);
+        }
+        const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+        fs.writeFileSync(fd, buf);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } else {
+      fs.writeFileSync(tmpPath, content, {
+        ...(typeof content === 'string' ? { encoding: 'utf8' } : {}),
+        ...(fileMode !== undefined ? { mode: fileMode } : {}),
+      });
+    }
+    let lastErr = null;
+    for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        const code = err?.code;
+        if (
+          attempt < retryDelays.length &&
+          (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
+        ) {
+          syncSleepMs(retryDelays[attempt]);
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (lastErr) throw lastErr;
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // best-effort temp cleanup
+    }
+    throw err;
+  }
+}
+
+/**
+ * Atomically writes JSON to `filePath` (write temp + rename) with short Windows
+ * retry backoff for transient `EPERM` / `EBUSY` / `EACCES` lock contention.
+ */
+export function writeJsonAtomicSync(filePath, data, options = {}) {
+  atomicWriteSync(filePath, JSON.stringify(data, null, 2) + '\n', options);
+}
+
+/**
+ * Atomically writes sensitive file bytes/text with restrictive permissions
+ * (`0o700` dir, `0o600` file, Windows private ACL, exclusive temp + fsync, symlink rejection).
+ */
+export function writeFileAtomicPrivateSync(
+  filePath,
+  data,
+  { dirMode = 0o700, fileMode = 0o600 } = {}
+) {
+  atomicWriteSync(filePath, data, {
+    dirMode,
+    fileMode,
+    exclusiveTemp: true,
+    privateAcl: true,
+  });
 }
 
 function isExecutableFile(filePath, existsSyncFn, statSyncFn) {
