@@ -342,6 +342,9 @@ test('MCP integration: full lifecycle over stdio', async () => {
     assert.equal(resRead.result.contents[0]._meta.ui.prefersBorder, false);
     assert.match(resRead.result.contents[0].text, /<!DOCTYPE html>/i);
     assert.match(resRead.result.contents[0].text, /btn-check-update/);
+    assert.match(resRead.result.contents[0].text, /sec-jobs-sessions/);
+    assert.match(resRead.result.contents[0].text, /btn-refresh-jobs/);
+    assert.match(resRead.result.contents[0].text, /hdr-running-pill/);
     assert.equal(resRead.result.contents[0].text.includes('btn-notify-chat'), false);
 
     const batchRes = await client.requestBatch([
@@ -738,10 +741,10 @@ test('MCP integration: full lifecycle over stdio', async () => {
       assert.equal(recoverClean.data.recovered, 'clean');
     }
 
-    // 8f. v0.4.1 update status & unconfirmed apply guard
+    // 8f. v0.4.2 update status & unconfirmed apply guard
     const stateCheck = await client.callTool('app_get_state', {});
     assert.equal(stateCheck.isError, false);
-    assert.equal(stateCheck.data.update.running_version, '0.4.1');
+    assert.equal(stateCheck.data.update.running_version, '0.4.2');
 
     const unconfirmedUpdate = await client.callTool('app_apply_update', { confirmed: false });
     assert.equal(unconfirmedUpdate.isError, true);
@@ -816,13 +819,13 @@ test('MCP integration: end-to-end app_check_update -> app_apply_update against l
     copyRuntimeFiles(PLUGIN_ROOT, installedDir);
     copyRuntimeFiles(PLUGIN_ROOT, stagedNextDir);
 
-    // Seed installed target as v0.4.0 and remote package as v0.4.2
+    // Seed installed target as v0.4.0 and remote package as v0.4.3
     const oldManifest = JSON.parse(fs.readFileSync(path.join(installedDir, 'plugin.json'), 'utf8'));
     oldManifest.version = '0.4.0';
     fs.writeFileSync(path.join(installedDir, 'plugin.json'), JSON.stringify(oldManifest, null, 2), 'utf8');
 
     const newManifest = JSON.parse(fs.readFileSync(path.join(stagedNextDir, 'plugin.json'), 'utf8'));
-    newManifest.version = '0.4.2';
+    newManifest.version = '0.4.3';
     fs.writeFileSync(path.join(stagedNextDir, 'plugin.json'), JSON.stringify(newManifest, null, 2), 'utf8');
 
     const tarballGz = buildRuntimeTarGzFromDir(stagedNextDir, 'agy-plugins-main/plugins/codex-bridge');
@@ -830,7 +833,7 @@ test('MCP integration: end-to-end app_check_update -> app_apply_update against l
     server = http.createServer((req, res) => {
       if (req.url === '/plugin.json') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ name: 'codex-bridge', version: '0.4.2' }));
+        res.end(JSON.stringify({ name: 'codex-bridge', version: '0.4.3' }));
         return;
       }
       if (req.url === '/tarball.tar.gz') {
@@ -862,21 +865,21 @@ test('MCP integration: end-to-end app_check_update -> app_apply_update against l
     assert.equal(chk.isError, false);
     assert.equal(chk.data.ok, true);
     assert.equal(chk.data.disk_version, '0.4.0');
-    assert.equal(chk.data.latest_version, '0.4.2');
+    assert.equal(chk.data.latest_version, '0.4.3');
     assert.equal(chk.data.update_available, true);
 
     const appRes = await client.callTool('app_apply_update', {
       confirmed: true,
-      expected_version: '0.4.2',
+      expected_version: '0.4.3',
     });
     assert.equal(appRes.isError, false);
     assert.equal(appRes.data.ok, true);
     assert.equal(appRes.data.previous_version, '0.4.0');
-    assert.equal(appRes.data.updated_version, '0.4.2');
+    assert.equal(appRes.data.updated_version, '0.4.3');
     assert.equal(appRes.data.restart_required, true);
     assert.equal(
       JSON.parse(fs.readFileSync(path.join(installedDir, 'plugin.json'), 'utf8')).version,
-      '0.4.2'
+      '0.4.3'
     );
   } finally {
     if (client) await client.close();

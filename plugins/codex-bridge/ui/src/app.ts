@@ -135,11 +135,15 @@ interface PanelState {
   jobs: Array<{
     job_id: string;
     status: string;
+    timed_out?: boolean;
     kind: string;
     mode: string;
     profile: string;
     model: string | null;
     elapsed_sec: number;
+    events_count?: number;
+    last_activity_at?: string | null;
+    idle_sec?: number | null;
   }>;
   sessions: Array<{
     session_id: string;
@@ -190,6 +194,10 @@ const I18N: Record<Lang, Record<string, string>> = {
     sessions: 'Sessions',
     noJobs: 'No active or recent jobs.',
     noSessions: 'No bridge-tracked sessions.',
+    runningPill: 'running',
+    eventsLabel: 'events',
+    idleLabel: 'idle',
+    refreshJobs: 'Refresh jobs & sessions',
     cancel: 'Cancel',
     archive: 'Archive',
     del: 'Delete',
@@ -278,6 +286,10 @@ const I18N: Record<Lang, Record<string, string>> = {
     sessions: 'Sessions',
     noJobs: 'Chưa có job nào.',
     noSessions: 'Chưa có session nào được lưu.',
+    runningPill: 'đang chạy',
+    eventsLabel: 'sự kiện',
+    idleLabel: 'chờ',
+    refreshJobs: 'Làm mới jobs & sessions',
     cancel: 'Hủy',
     archive: 'Lưu trữ',
     del: 'Xóa',
@@ -341,7 +353,7 @@ const MODE_LABELS: Record<ModeId, string> = {
   'rescue-only': 'Rescue Only',
 };
 
-const app = new App({ name: 'Codex Bridge', version: '0.4.1' }, {});
+const app = new App({ name: 'Codex Bridge', version: '0.4.2' }, {});
 let state: PanelState | null = null;
 let loadingUsage = false;
 let usageError: string | null = null;
@@ -353,6 +365,20 @@ let dryRunPreview: DryRunPreview | null = null;
 let accountBusy = false;
 let accountError: string | null = null;
 let accountsExpanded = false;
+let policyExpanded = false;
+let jobsExpanded = false;
+let jobsRefreshBusy = false;
+let activityRefreshInFlight = false;
+let queuedActivityRefresh: { queued: boolean; manual: boolean } = { queued: false, manual: false };
+let lastActivityRefreshMs = 0;
+let lastActivitySig = '';
+let lastJobsStructureSig = '';
+let lastSessionsSig = '';
+let activityPollTimer: ReturnType<typeof setTimeout> | null = null;
+let stateRevision = 0;
+let pendingJobId: string | null = null;
+let pendingSessionId: string | null = null;
+let activityError: string | null = null;
 let updateCheckBusy = false;
 let updateBusy = false;
 let updateConfirmPending = false;
@@ -411,6 +437,24 @@ function applyHostStyles(ctx: any) {
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 }
 
+function commitFullState(nextState: PanelState) {
+  state = nextState;
+  stateRevision += 1;
+  lastActivityRefreshMs = Date.now();
+  syncActivityTrackingSigs();
+}
+
+function extractToolError(res: any, parsed: any, fallback: string): string | null {
+  if (res?.isError || parsed?.ok === false || (typeof parsed?.error === 'string' && parsed.error)) {
+    if (typeof parsed?.error === 'string' && parsed.error) return parsed.error;
+    const textBlock = Array.isArray(res?.content)
+      ? res.content.find((c: any) => c?.type === 'text' && typeof c.text === 'string')
+      : null;
+    return textBlock?.text || fallback;
+  }
+  return null;
+}
+
 async function savePatch(patch: Record<string, unknown>) {
   saveBadge = t('saving');
   render();
@@ -421,9 +465,10 @@ async function savePatch(patch: Record<string, unknown>) {
     });
     const parsed = parseToolPayload(res);
     if (parsed?.state) {
-      state = parsed.state;
+      commitFullState(parsed.state);
     } else if (parsed?.config && state) {
       state.config = parsed.config;
+      stateRevision += 1;
     }
     confirmResetArmed = false;
     saveBadge = t('saved');
@@ -472,11 +517,354 @@ async function reloadFullState() {
     const res = await app.callServerTool({ name: 'app_get_state', arguments: {} });
     const parsed = parseToolPayload(res);
     if (parsed) {
-      state = parsed;
+      commitFullState(parsed);
       render();
+      scheduleActivityPoll();
     }
   } catch {
     // ignore
+  }
+}
+
+function computeActivitySig(
+  jobs: PanelState['jobs'],
+  sessions: PanelState['sessions']
+): string {
+  return JSON.stringify({ jobs, sessions });
+}
+
+function computeJobsStructureSig(
+  jobs: PanelState['jobs'],
+  pendingJob: string | null
+): string {
+  return JSON.stringify(
+    jobs.map((j) => ({
+      job_id: j.job_id,
+      status: j.status,
+      timed_out: Boolean(j.timed_out),
+      kind: j.kind,
+      profile: j.profile,
+      mode: j.mode,
+      pending: pendingJob === j.job_id,
+    }))
+  );
+}
+
+function computeSessionsSig(
+  sessions: PanelState['sessions'],
+  armedId: string | null,
+  pendingSession: string | null
+): string {
+  return JSON.stringify({ sessions, armedId, pendingSession });
+}
+
+function syncActivityTrackingSigs() {
+  lastActivitySig = computeActivitySig(state?.jobs || [], state?.sessions || []);
+  lastJobsStructureSig = computeJobsStructureSig(state?.jobs || [], pendingJobId);
+  lastSessionsSig = computeSessionsSig(
+    state?.sessions || [],
+    confirmDeleteSessionId,
+    pendingSessionId
+  );
+}
+
+function renderHeaderRunningPill(): string {
+  const jobs = state?.jobs || [];
+  const running = jobs.filter((j) => j.status === 'running');
+  if (running.length === 0) return '';
+  return `<span class="pill info"><span class="live-dot"></span>${running.length} ${escapeHtml(t('runningPill'))} · ${Math.round(running[0].elapsed_sec)}s</span>`;
+}
+
+function renderJobsSummaryMeta(): string {
+  const jobs = state?.jobs || [];
+  const sessions = state?.sessions || [];
+  const running = jobs.filter((j) => j.status === 'running');
+  return `
+    ${running.length > 0 ? `<span class="pill info">${running.length} ${escapeHtml(t('runningPill'))} · ${Math.round(running[0].elapsed_sec)}s</span>` : ''}
+    <span class="muted">${jobs.length} ${escapeHtml(t('jobs'))} · ${sessions.length} ${escapeHtml(t('sessions'))} ${jobsExpanded ? '▾' : '▸'}</span>
+  `;
+}
+
+function renderJobMetaHtml(j: PanelState['jobs'][number]): string {
+  const isRunning = j.status === 'running';
+  const idleSec = isRunning && typeof j.idle_sec === 'number' ? j.idle_sec : null;
+  const eventsText =
+    typeof j.events_count === 'number' && (isRunning || j.events_count > 0)
+      ? ` · ${j.events_count} ${escapeHtml(t('eventsLabel'))}`
+      : '';
+  const idleBadge =
+    idleSec !== null && idleSec >= 15
+      ? ` <span class="pill ${idleSec >= 60 ? 'warn' : ''}">${escapeHtml(t('idleLabel'))} ${idleSec}s</span>`
+      : '';
+  return `${escapeHtml(j.kind)} · ${escapeHtml(j.mode)} · ${j.elapsed_sec}s${eventsText}${idleBadge}`;
+}
+
+function renderActivityError(): string {
+  return activityError ? `<div class="banner warn">${escapeHtml(activityError)}</div>` : '';
+}
+
+function renderJobsList(): string {
+  const jobs = state?.jobs || [];
+  return `
+    <div class="muted">${escapeHtml(t('jobs'))}</div>
+    ${
+      jobs.length === 0
+        ? `<div class="muted">${escapeHtml(t('noJobs'))}</div>`
+        : jobs
+            .map((j) => {
+              const isRunning = j.status === 'running';
+              const isPending = pendingJobId === j.job_id;
+              return `
+                <div class="list-item">
+                  <div class="item-main">
+                    <div class="item-title">${escapeHtml(j.job_id)} · ${escapeHtml(j.status)} (${escapeHtml(j.profile)})${j.timed_out ? ' · timeout' : ''}</div>
+                    <div class="muted" data-job-meta="${escapeHtml(j.job_id)}">${renderJobMetaHtml(j)}</div>
+                  </div>
+                  <div class="actions">
+                    ${
+                      isRunning
+                        ? `<button class="btn danger" data-cancel-job="${escapeHtml(j.job_id)}" ${isPending ? 'disabled' : ''}>${isPending ? '...' : escapeHtml(t('cancel'))}</button>`
+                        : ''
+                    }
+                  </div>
+                </div>`;
+            })
+            .join('')
+    }
+  `;
+}
+
+function renderSessionsList(): string {
+  const sessions = state?.sessions || [];
+  return `
+    <div class="muted" style="margin-top:4px">${escapeHtml(t('sessions'))}</div>
+    ${
+      sessions.length === 0
+        ? `<div class="muted">${escapeHtml(t('noSessions'))}</div>`
+        : sessions
+            .map((s) => {
+              const armed = confirmDeleteSessionId === s.session_id;
+              const isPending = pendingSessionId === s.session_id;
+              return `
+                <div class="list-item">
+                  <div class="item-main">
+                    <div class="item-title">${escapeHtml(s.summary || s.session_id)}</div>
+                    <div class="muted">${escapeHtml(s.session_id.slice(0, 12))} · ${escapeHtml(s.status)} · ${escapeHtml(s.model || 'inherited')}</div>
+                  </div>
+                  <div class="actions">
+                    ${
+                      armed
+                        ? `<button class="btn danger" data-confirm-del="${escapeHtml(s.session_id)}" ${isPending ? 'disabled' : ''}>${isPending ? '...' : escapeHtml(t('confirmDel'))}</button>
+                           <button class="btn" id="btn-cancel-del" ${isPending ? 'disabled' : ''}>${escapeHtml(t('keep'))}</button>`
+                        : `<button class="btn" data-archive-session="${escapeHtml(s.session_id)}" ${isPending ? 'disabled' : ''}>${isPending ? '...' : escapeHtml(t('archive'))}</button>
+                           <button class="btn danger" data-arm-del="${escapeHtml(s.session_id)}" ${isPending ? 'disabled' : ''}>${escapeHtml(t('del'))}</button>`
+                    }
+                  </div>
+                </div>`;
+            })
+            .join('')
+    }
+  `;
+}
+
+function renderJobsSessionsBody(): string {
+  return `
+    <div id="activity-error-slot">${renderActivityError()}</div>
+    <div id="jobs-list-slot">${renderJobsList()}</div>
+    <div id="sessions-list-slot">${renderSessionsList()}</div>
+  `;
+}
+
+function patchJobsAndSessionsDom() {
+  const hdrPill = document.getElementById('hdr-running-pill');
+  if (hdrPill) {
+    hdrPill.innerHTML = renderHeaderRunningPill();
+  }
+  const meta = document.getElementById('jobs-summary-meta');
+  if (meta) {
+    meta.innerHTML = renderJobsSummaryMeta();
+  }
+
+  const errSlot = document.getElementById('activity-error-slot');
+  if (errSlot) {
+    errSlot.innerHTML = renderActivityError();
+  }
+
+  const jobsSlot = document.getElementById('jobs-list-slot');
+  const jobs = state?.jobs || [];
+  const nextJobsStructureSig = computeJobsStructureSig(jobs, pendingJobId);
+  if (jobsSlot) {
+    if (nextJobsStructureSig === lastJobsStructureSig) {
+      for (const j of jobs) {
+        const metaEl = jobsSlot.querySelector<HTMLElement>(
+          `[data-job-meta="${CSS.escape(j.job_id)}"]`
+        );
+        if (metaEl) {
+          metaEl.innerHTML = renderJobMetaHtml(j);
+        }
+      }
+    } else {
+      jobsSlot.innerHTML = renderJobsList();
+      bindJobsListHandlers(jobsSlot);
+      lastJobsStructureSig = nextJobsStructureSig;
+    }
+  } else {
+    lastJobsStructureSig = nextJobsStructureSig;
+  }
+
+  const sessionsSlot = document.getElementById('sessions-list-slot');
+  const sessions = state?.sessions || [];
+  const nextSessionsSig = computeSessionsSig(
+    sessions,
+    confirmDeleteSessionId,
+    pendingSessionId
+  );
+  if (sessionsSlot) {
+    if (nextSessionsSig !== lastSessionsSig) {
+      sessionsSlot.innerHTML = renderSessionsList();
+      bindSessionsListHandlers(sessionsSlot);
+      lastSessionsSig = nextSessionsSig;
+    }
+  } else {
+    lastSessionsSig = nextSessionsSig;
+  }
+}
+
+function updateJobsRefreshButtonDom() {
+  const btn = document.getElementById('btn-refresh-jobs') as HTMLButtonElement | null;
+  if (!btn) return;
+  btn.disabled = jobsRefreshBusy;
+  btn.textContent = jobsRefreshBusy ? '...' : '↻';
+}
+
+function clearActivityPollTimer() {
+  if (activityPollTimer !== null) {
+    clearTimeout(activityPollTimer);
+    activityPollTimer = null;
+  }
+}
+
+function scheduleActivityPoll() {
+  clearActivityPollTimer();
+  if (!state || document.visibilityState === 'hidden') {
+    return;
+  }
+  const hasRunning = (state.jobs || []).some((j) => j.status === 'running');
+  const intervalMs = hasRunning ? 2500 : 8000;
+  activityPollTimer = setTimeout(() => {
+    void refreshActivity(false);
+  }, intervalMs);
+}
+
+async function refreshActivity(manual = false) {
+  if (!state) {
+    return;
+  }
+  if (!manual && document.visibilityState === 'hidden') {
+    return;
+  }
+  if (activityRefreshInFlight) {
+    queuedActivityRefresh = {
+      queued: true,
+      manual: queuedActivityRefresh.manual || manual,
+    };
+    return;
+  }
+  clearActivityPollTimer();
+  activityRefreshInFlight = true;
+  const startRev = stateRevision;
+  if (manual) {
+    jobsRefreshBusy = true;
+    activityError = null;
+    updateJobsRefreshButtonDom();
+    patchJobsAndSessionsDom();
+  }
+  try {
+    const [jobsSettled, sessionsSettled] = await Promise.allSettled([
+      app.callServerTool({ name: 'app_manage_job', arguments: { action: 'list' } }),
+      app.callServerTool({ name: 'app_manage_session', arguments: { action: 'list' } }),
+    ]);
+    if (!state || startRev !== stateRevision) {
+      return;
+    }
+
+    let nextJobs = state.jobs;
+    let nextSessions = state.sessions;
+    const errors: string[] = [];
+
+    if (jobsSettled.status === 'fulfilled') {
+      const jobsPayload = parseToolPayload(jobsSettled.value as any);
+      const errMsg = extractToolError(jobsSettled.value, jobsPayload, 'Failed to refresh jobs.');
+      if (errMsg) {
+        errors.push(errMsg);
+      } else if (Array.isArray(jobsPayload?.jobs)) {
+        nextJobs = jobsPayload.jobs;
+      }
+    } else {
+      errors.push(
+        jobsSettled.reason instanceof Error
+          ? jobsSettled.reason.message
+          : String(jobsSettled.reason)
+      );
+    }
+
+    if (sessionsSettled.status === 'fulfilled') {
+      const sessionsPayload = parseToolPayload(sessionsSettled.value as any);
+      const errMsg = extractToolError(
+        sessionsSettled.value,
+        sessionsPayload,
+        'Failed to refresh sessions.'
+      );
+      if (errMsg) {
+        errors.push(errMsg);
+      } else if (Array.isArray(sessionsPayload?.sessions)) {
+        nextSessions = sessionsPayload.sessions;
+      }
+    } else {
+      errors.push(
+        sessionsSettled.reason instanceof Error
+          ? sessionsSettled.reason.message
+          : String(sessionsSettled.reason)
+      );
+    }
+
+    lastActivityRefreshMs = Date.now();
+    const prevError = activityError;
+    if (manual) {
+      activityError = errors.length > 0 ? errors.join(' | ') : null;
+    }
+
+    const nextSig = computeActivitySig(nextJobs, nextSessions);
+    if (nextSig !== lastActivitySig || activityError !== prevError) {
+      state.jobs = nextJobs;
+      state.sessions = nextSessions;
+      lastActivitySig = nextSig;
+      if (
+        confirmDeleteSessionId &&
+        !nextSessions.some((s: { session_id: string }) => s.session_id === confirmDeleteSessionId)
+      ) {
+        confirmDeleteSessionId = null;
+      }
+      patchJobsAndSessionsDom();
+    }
+  } catch (err) {
+    if (manual) {
+      activityError = err instanceof Error ? err.message : String(err);
+      patchJobsAndSessionsDom();
+    }
+  } finally {
+    activityRefreshInFlight = false;
+    if (manual) {
+      jobsRefreshBusy = false;
+      updateJobsRefreshButtonDom();
+    }
+    const nextQueued = queuedActivityRefresh;
+    if (nextQueued.queued) {
+      queuedActivityRefresh = { queued: false, manual: false };
+      void refreshActivity(nextQueued.manual);
+    } else {
+      scheduleActivityPoll();
+    }
   }
 }
 
@@ -497,7 +885,7 @@ async function checkUpdates(forceRefresh: boolean) {
       throw new Error(parsed?.error || 'Update check failed.');
     }
     if (parsed?.state) {
-      state = parsed.state as PanelState;
+      commitFullState(parsed.state as PanelState);
     }
     if (parsed?.ok === false && parsed?.error && forceRefresh) {
       updateError = parsed.error;
@@ -538,7 +926,7 @@ async function applyPluginUpdate() {
       throw new Error(parsed?.error || 'Failed to apply plugin update.');
     }
     if (parsed?.state) {
-      state = parsed.state as PanelState;
+      commitFullState(parsed.state as PanelState);
     } else if (state?.update && parsed?.updated_version) {
       state.update = {
         ...state.update,
@@ -790,6 +1178,7 @@ function render() {
     return;
   }
 
+  lastActivitySig = computeActivitySig(state.jobs || [], state.sessions || []);
   const snap = state.runtime_state?.quota_snapshot || null;
   const qp = state.config.quota_policy;
   const guardCls =
@@ -810,6 +1199,7 @@ function render() {
         <span class="pill">v${escapeHtml(state.version)}</span>
         <span class="pill ${guardCls}">${escapeHtml(state.quota_guard?.quotaState || 'ok')}</span>
         ${snap?.plan_type ? `<span class="pill">${escapeHtml(snap.plan_type)}</span>` : ''}
+        <span id="hdr-running-pill">${renderHeaderRunningPill()}</span>
         ${hasNewUpdate ? `<span class="pill info">v${escapeHtml(upd!.latest_version!)}!</span>` : ''}
       </div>
       <div class="actions">
@@ -966,7 +1356,7 @@ function render() {
       }
     </div>
 
-    <details class="card">
+    <details class="card" id="sec-policy" ${policyExpanded ? 'open' : ''}>
       <summary>
         <span>${escapeHtml(t('policyTitle'))}</span>
         <span class="muted">5h &lt; ${qp.min_five_hour_remaining_pct}% · 7d &lt; ${qp.min_weekly_remaining_pct}%</span>
@@ -990,60 +1380,17 @@ function render() {
       </div>
     </details>
 
-    <details class="card">
+    <details class="card" id="sec-jobs-sessions" ${jobsExpanded ? 'open' : ''}>
       <summary>
         <span>${escapeHtml(t('jobsSessionsTitle'))}</span>
-        <span class="muted">${state.jobs.length} ${escapeHtml(t('jobs'))} · ${state.sessions.length} ${escapeHtml(t('sessions'))}</span>
+        <span class="actions">
+          <span id="jobs-summary-meta" class="actions">${renderJobsSummaryMeta()}</span>
+          <button type="button" class="btn compact" id="btn-refresh-jobs" title="${escapeHtml(t('refreshJobs'))}" ${jobsRefreshBusy ? 'disabled' : ''}>${jobsRefreshBusy ? '...' : '↻'}</button>
+        </span>
       </summary>
-      <div class="muted" style="margin-top:4px">${escapeHtml(t('jobs'))}</div>
-      ${
-        state.jobs.length === 0
-          ? `<div class="muted">${escapeHtml(t('noJobs'))}</div>`
-          : state.jobs
-              .map(
-                (j) => `
-              <div class="list-item">
-                <div class="item-main">
-                  <div class="item-title">${escapeHtml(j.job_id)} · ${escapeHtml(j.status)} (${escapeHtml(j.profile)})</div>
-                  <div class="muted">${escapeHtml(j.kind)} · ${escapeHtml(j.mode)} · ${j.elapsed_sec}s</div>
-                </div>
-                <div class="actions">
-                  ${
-                    j.status === 'running'
-                      ? `<button class="btn danger" data-cancel-job="${escapeHtml(j.job_id)}">${escapeHtml(t('cancel'))}</button>`
-                      : ''
-                  }
-                </div>
-              </div>`
-              )
-              .join('')
-      }
-      <div class="muted" style="margin-top:4px">${escapeHtml(t('sessions'))}</div>
-      ${
-        state.sessions.length === 0
-          ? `<div class="muted">${escapeHtml(t('noSessions'))}</div>`
-          : state.sessions
-              .map((s) => {
-                const armed = confirmDeleteSessionId === s.session_id;
-                return `
-                  <div class="list-item">
-                    <div class="item-main">
-                      <div class="item-title">${escapeHtml(s.summary || s.session_id)}</div>
-                      <div class="muted">${escapeHtml(s.session_id.slice(0, 12))} · ${escapeHtml(s.status)} · ${escapeHtml(s.model || 'inherited')}</div>
-                    </div>
-                    <div class="actions">
-                      ${
-                        armed
-                          ? `<button class="btn danger" data-confirm-del="${escapeHtml(s.session_id)}">${escapeHtml(t('confirmDel'))}</button>
-                             <button class="btn" id="btn-cancel-del">${escapeHtml(t('keep'))}</button>`
-                          : `<button class="btn" data-archive-session="${escapeHtml(s.session_id)}">${escapeHtml(t('archive'))}</button>
-                             <button class="btn danger" data-arm-del="${escapeHtml(s.session_id)}">${escapeHtml(t('del'))}</button>`
-                      }
-                    </div>
-                  </div>`;
-              })
-              .join('')
-      }
+      <div id="jobs-sessions-body" class="jobs-body">
+        ${renderJobsSessionsBody()}
+      </div>
     </details>
 
     <div class="panel-footer">
@@ -1059,7 +1406,109 @@ function render() {
     </div>
   `;
 
+  syncActivityTrackingSigs();
   bindHandlers(root);
+}
+
+function bindJobsListHandlers(container: HTMLElement) {
+  container.querySelectorAll<HTMLButtonElement>('[data-cancel-job]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const jobId = btn.dataset.cancelJob;
+      if (!jobId || pendingJobId || pendingSessionId) return;
+      pendingJobId = jobId;
+      activityError = null;
+      patchJobsAndSessionsDom();
+      try {
+        const res = await app.callServerTool({
+          name: 'app_manage_job',
+          arguments: { action: 'cancel', job_id: jobId },
+        });
+        const parsed = parseToolPayload(res as any);
+        const errMsg = extractToolError(res, parsed, 'Failed to cancel job.');
+        if (errMsg) {
+          throw new Error(errMsg);
+        }
+        pendingJobId = null;
+        await refreshActivity(true);
+      } catch (err) {
+        pendingJobId = null;
+        activityError = err instanceof Error ? err.message : String(err);
+        patchJobsAndSessionsDom();
+      }
+    });
+  });
+}
+
+function bindSessionsListHandlers(container: HTMLElement) {
+  container.querySelectorAll<HTMLButtonElement>('[data-archive-session]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const sid = btn.dataset.archiveSession;
+      if (!sid || pendingJobId || pendingSessionId) return;
+      pendingSessionId = sid;
+      activityError = null;
+      patchJobsAndSessionsDom();
+      try {
+        const res = await app.callServerTool({
+          name: 'app_manage_session',
+          arguments: { action: 'archive', session_id: sid },
+        });
+        const parsed = parseToolPayload(res as any);
+        const errMsg = extractToolError(res, parsed, 'Failed to archive session.');
+        if (errMsg) {
+          throw new Error(errMsg);
+        }
+        pendingSessionId = null;
+        await refreshActivity(true);
+      } catch (err) {
+        pendingSessionId = null;
+        activityError = err instanceof Error ? err.message : String(err);
+        patchJobsAndSessionsDom();
+      }
+    });
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-arm-del]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (pendingJobId || pendingSessionId) return;
+      confirmDeleteSessionId = btn.dataset.armDel || null;
+      activityError = null;
+      patchJobsAndSessionsDom();
+    });
+  });
+
+  container.querySelector('#btn-cancel-del')?.addEventListener('click', () => {
+    if (pendingJobId || pendingSessionId) return;
+    confirmDeleteSessionId = null;
+    patchJobsAndSessionsDom();
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-confirm-del]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const sid = btn.dataset.confirmDel;
+      if (!sid || pendingJobId || pendingSessionId) return;
+      pendingSessionId = sid;
+      activityError = null;
+      patchJobsAndSessionsDom();
+      try {
+        const res = await app.callServerTool({
+          name: 'app_manage_session',
+          arguments: { action: 'delete', session_id: sid },
+        });
+        const parsed = parseToolPayload(res as any);
+        const errMsg = extractToolError(res, parsed, 'Failed to delete session.');
+        if (errMsg) {
+          throw new Error(errMsg);
+        }
+        confirmDeleteSessionId = null;
+        pendingSessionId = null;
+        await refreshActivity(true);
+      } catch (err) {
+        pendingSessionId = null;
+        activityError = err instanceof Error ? err.message : String(err);
+        patchJobsAndSessionsDom();
+      }
+    });
+  });
 }
 
 function bindHandlers(root: HTMLElement) {
@@ -1140,7 +1589,7 @@ function bindHandlers(root: HTMLElement) {
       });
       const parsed = parseToolPayload(res);
       if (parsed?.error) throw new Error(parsed.error);
-      if (parsed?.state) state = parsed.state;
+      if (parsed?.state) commitFullState(parsed.state);
       dryRunPreview = null;
     } catch (err) {
       accountError = err instanceof Error ? err.message : String(err);
@@ -1161,7 +1610,7 @@ function bindHandlers(root: HTMLElement) {
       });
       const parsed = parseToolPayload(res);
       if (parsed?.error) throw new Error(parsed.error);
-      if (parsed?.state) state = parsed.state;
+      if (parsed?.state) commitFullState(parsed.state);
     } catch (err) {
       accountError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -1216,7 +1665,7 @@ function bindHandlers(root: HTMLElement) {
       });
       const parsed = parseToolPayload(res);
       if (parsed?.error) throw new Error(parsed.error);
-      if (parsed?.state) state = parsed.state;
+      if (parsed?.state) commitFullState(parsed.state);
       dryRunPreview = null;
     } catch (err) {
       accountError = err instanceof Error ? err.message : String(err);
@@ -1281,6 +1730,29 @@ function bindHandlers(root: HTMLElement) {
     void savePatch({ ui: { language: (e.target as HTMLSelectElement).value } });
   });
 
+  root.querySelector<HTMLDetailsElement>('#sec-policy')?.addEventListener('toggle', (e) => {
+    policyExpanded = (e.currentTarget as HTMLDetailsElement).open;
+  });
+
+  root.querySelector<HTMLDetailsElement>('#sec-jobs-sessions')?.addEventListener('toggle', (e) => {
+    const el = e.currentTarget as HTMLDetailsElement;
+    const wasOpen = jobsExpanded;
+    jobsExpanded = el.open;
+    const meta = document.getElementById('jobs-summary-meta');
+    if (meta) {
+      meta.innerHTML = renderJobsSummaryMeta();
+    }
+    if (!wasOpen && el.open && document.visibilityState !== 'hidden') {
+      void refreshActivity(false);
+    }
+  });
+
+  root.querySelector('#btn-refresh-jobs')?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    void refreshActivity(true);
+  });
+
   root.querySelector('#btn-arm-reset')?.addEventListener('click', () => {
     confirmResetArmed = true;
     render();
@@ -1293,50 +1765,34 @@ function bindHandlers(root: HTMLElement) {
     void savePatch({ reset: true });
   });
 
-  root.querySelectorAll<HTMLButtonElement>('[data-cancel-job]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      await app.callServerTool({
-        name: 'app_manage_job',
-        arguments: { action: 'cancel', job_id: btn.dataset.cancelJob },
-      });
-      await reloadFullState();
-    });
-  });
-
-  root.querySelectorAll<HTMLButtonElement>('[data-archive-session]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      await app.callServerTool({
-        name: 'app_manage_session',
-        arguments: { action: 'archive', session_id: btn.dataset.archiveSession },
-      });
-      await reloadFullState();
-    });
-  });
-
-  root.querySelectorAll<HTMLButtonElement>('[data-arm-del]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      confirmDeleteSessionId = btn.dataset.armDel || null;
-      render();
-    });
-  });
-
-  root.querySelector('#btn-cancel-del')?.addEventListener('click', () => {
-    confirmDeleteSessionId = null;
-    render();
-  });
-
-  root.querySelectorAll<HTMLButtonElement>('[data-confirm-del]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const sid = btn.dataset.confirmDel;
-      confirmDeleteSessionId = null;
-      await app.callServerTool({
-        name: 'app_manage_session',
-        arguments: { action: 'delete', session_id: sid },
-      });
-      await reloadFullState();
-    });
-  });
+  const jobsSlot = root.querySelector('#jobs-list-slot') as HTMLElement | null;
+  if (jobsSlot) {
+    bindJobsListHandlers(jobsSlot);
+  }
+  const sessionsSlot = root.querySelector('#sessions-list-slot') as HTMLElement | null;
+  if (sessionsSlot) {
+    bindSessionsListHandlers(sessionsSlot);
+  }
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    clearActivityPollTimer();
+    return;
+  }
+  if (state && Date.now() - lastActivityRefreshMs >= 1500) {
+    void refreshActivity(false);
+  } else {
+    scheduleActivityPoll();
+  }
+});
+
+window.addEventListener('focus', () => {
+  if (!state || document.visibilityState === 'hidden') return;
+  if (Date.now() - lastActivityRefreshMs >= 1500) {
+    void refreshActivity(false);
+  }
+});
 
 // Register lifecycle handlers BEFORE app.connect() so no initial notification is missed.
 app.ontoolinput = () => {
@@ -1346,8 +1802,9 @@ app.ontoolinput = () => {
 app.ontoolresult = (result) => {
   const parsed = parseToolPayload(result as any);
   if (parsed && typeof parsed === 'object' && parsed.config) {
-    state = parsed as PanelState;
+    commitFullState(parsed as PanelState);
     render();
+    scheduleActivityPoll();
     if (!state.runtime_state?.quota_snapshot) {
       void refreshUsage(false);
     }
@@ -1368,6 +1825,8 @@ async function init() {
   applyHostStyles(app.getHostContext());
   if (!state) {
     await reloadFullState();
+  } else {
+    scheduleActivityPoll();
   }
   if (state && !state.runtime_state?.quota_snapshot) {
     void refreshUsage(false);

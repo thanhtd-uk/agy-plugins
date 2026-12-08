@@ -60,6 +60,10 @@ async function handleAppServer() {
         if (delayMs > 0) {
           await new Promise((r) => setTimeout(r, delayMs));
         }
+        const nowSec = Math.floor(Date.now() / 1000);
+        const fiveHourReset = nowSec + 3 * 3600;
+        const weeklyReset = nowSec + 5 * 86400;
+        const creditExpire = nowSec + 14 * 86400;
         const result = process.env.FAKE_CODEX_USAGE_JSON
           ? JSON.parse(process.env.FAKE_CODEX_USAGE_JSON)
           : {
@@ -68,8 +72,8 @@ async function handleAppServer() {
               rateLimits: {
                 limitId: 'codex',
                 planType: 'team',
-                primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: 1796730055 },
-                secondary: { usedPercent: 25, windowDurationMins: 10080, resetsAt: 1797316855 },
+                primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: fiveHourReset },
+                secondary: { usedPercent: 25, windowDurationMins: 10080, resetsAt: weeklyReset },
                 credits: { hasCredits: false, unlimited: false, balance: null },
                 spendControlReached: false,
                 rateLimitReachedType: null,
@@ -78,8 +82,8 @@ async function handleAppServer() {
                 codex: {
                   limitId: 'codex',
                   planType: 'team',
-                  primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: 1796730055 },
-                  secondary: { usedPercent: 25, windowDurationMins: 10080, resetsAt: 1797316855 },
+                  primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: fiveHourReset },
+                  secondary: { usedPercent: 25, windowDurationMins: 10080, resetsAt: weeklyReset },
                   credits: { hasCredits: false, unlimited: false, balance: null },
                   spendControlReached: false,
                   rateLimitReachedType: null,
@@ -92,7 +96,7 @@ async function handleAppServer() {
                     id: 'secret-credit-uuid-999',
                     resetType: 'codexRateLimits',
                     status: 'available',
-                    expiresAt: 1798265155,
+                    expiresAt: creditExpire,
                     title: 'Full reset (Weekly + 5 hr)',
                     description: 'Free reset credit',
                   },

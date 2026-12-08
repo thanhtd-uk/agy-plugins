@@ -358,6 +358,31 @@
       border-top: 1px solid var(--bd-2);
       flex-wrap: wrap;
     }
+    .btn.compact {
+      padding: 2px 7px;
+      font-size: 11px;
+    }
+    .jobs-body {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 4px;
+    }
+    .live-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--fg-info);
+      display: inline-block;
+      animation: pulse-dot 1.4s ease-in-out infinite;
+    }
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.8); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .live-dot { animation: none; }
+    }
     @media (max-width: 520px) {
       .flow-strip {
         grid-template-columns: 1fr;

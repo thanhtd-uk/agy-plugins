@@ -1868,8 +1868,9 @@ if (process.platform === 'win32') {
     fs.writeFileSync(
       launcherPath,
       [
+        "import os from 'node:os';",
         "import { spawn } from 'node:child_process';",
-        "const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });",
+        "const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { cwd: os.tmpdir(), detached: true, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });",
         'child.unref();',
         "child.on('spawn', () => {",
         '  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: String(child.pid) } }));',
@@ -1914,7 +1915,7 @@ if (process.platform === 'win32') {
           // already exited
         }
       }
-      fs.rmSync(workDir, { recursive: true, force: true });
+      fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 });
     }
   });
 }
@@ -3707,6 +3708,101 @@ test('v0.4.1 self-updater compareSemver, tar/PAX extraction safety, update check
     if (server) {
       await new Promise((resolve) => server.close(resolve));
     }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.2 JobManager.listJobs sorts running jobs first and includes events_count, last_activity_at, and idle_sec', async () => {
+  const tmpDir = makeTempDir('cb-live-jobs-');
+  let resolveRunningJob;
+  const runningPromise = new Promise((resolve) => {
+    resolveRunningJob = resolve;
+  });
+  let callIndex = 0;
+  const activeTimestamp = new Date(Date.now() - 20_000).toISOString();
+  const jm = new JobManager({
+    sessionStore: { recordSession: () => {}, getSession: () => null },
+    env: { ...process.env, CODEX_BRIDGE_TEST_MODE: '1' },
+    startRun: () => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        return {
+          pid: 1001,
+          getProgress: () => ({ events_count: 1, last_activity_at: null, last_event: 'turn.completed' }),
+          donePromise: Promise.resolve({
+            status: 'completed',
+            output: 'ok',
+            exitCode: 0,
+            stderr: '',
+            timedOut: false,
+            sessionId: null,
+            usage: null,
+          }),
+          cancel: async () => ({ ok: true }),
+        };
+      }
+      return {
+        pid: 1002,
+        getProgress: () => ({
+          events_count: 7,
+          last_activity_at: activeTimestamp,
+          last_event: 'item.completed',
+        }),
+        donePromise: runningPromise,
+        cancel: async () => ({ ok: true }),
+      };
+    },
+  });
+
+  try {
+    await jm.startAndWait({
+      kind: 'exec',
+      cwd: tmpDir,
+      mode: 'read-only',
+      profile: 'fast',
+      model: 'gpt-6.2-sol',
+      reasoning_effort: 'high',
+      prompt: 'finished first',
+      wait_sec: 1,
+      max_runtime_sec: 60,
+      max_output_chars: 2000,
+    });
+    const pendingRes = await jm.startAndWait({
+      kind: 'review',
+      cwd: tmpDir,
+      mode: 'read-only',
+      profile: 'deep',
+      model: 'gpt-6.2-astra',
+      reasoning_effort: 'high',
+      prompt: 'still running',
+      wait_sec: 0.05,
+      max_runtime_sec: 60,
+      max_output_chars: 2000,
+    });
+    assert.equal(pendingRes.status, 'running');
+
+    const jobs = jm.listJobs();
+    assert.equal(jobs.length, 2);
+    assert.equal(jobs[0].status, 'running');
+    assert.equal(jobs[0].job_id, pendingRes.job_id);
+    assert.equal(jobs[0].events_count, 7);
+    assert.equal(jobs[0].last_activity_at, activeTimestamp);
+    assert.ok(typeof jobs[0].idle_sec === 'number' && jobs[0].idle_sec >= 19 && jobs[0].idle_sec <= 30);
+
+    assert.equal(jobs[1].status, 'completed');
+    assert.equal(jobs[1].events_count, 1);
+    assert.equal(jobs[1].idle_sec, undefined);
+  } finally {
+    resolveRunningJob({
+      status: 'completed',
+      output: 'done',
+      exitCode: 0,
+      stderr: '',
+      timedOut: false,
+      sessionId: null,
+      usage: null,
+    });
+    await new Promise((r) => setTimeout(r, 20));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

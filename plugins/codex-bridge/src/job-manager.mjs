@@ -574,7 +574,7 @@ export class JobManager {
     const cancelToken = Symbol('cancel');
     job.activeCancelToken = cancelToken;
     job.cancelReason = reason;
-    const graceMs = this.cancelGraceMs ?? (isTestMode(this.env) ? 500 : 5000);
+    const graceMs = this.cancelGraceMs ?? (isTestMode(this.env) ? 1500 : 5000);
     if (!job.activeCancelPromise) {
       const opSeq = ++job.cancelOpSeq;
       job.lastCancelError = null;
@@ -670,28 +670,51 @@ export class JobManager {
     };
   }
 
-  /** Lists active and recently finished jobs. */
+  /** Lists active (sorted first) and recently finished jobs with live progress metrics. */
   listJobs() {
     this._pruneFinishedJobs();
-    return Array.from(this.jobs.values()).map((job) => ({
-      job_id: job.job_id,
-      status: job.status,
-      ...(job.timedOut && job.status === 'running' ? { timed_out: true } : {}),
-      kind: job.spec.kind,
-      mode: job.spec.mode,
-      profile: job.spec.profile,
-      model: job.spec.model,
-      reasoning_effort: job.spec.reasoning_effort,
-      cwd: job.spec.cwd,
-      elapsed_sec: Number(
-        (((job.finishedAtMs ?? Date.now()) - job.startedAtMs) / 1000).toFixed(1)
-      ),
-    }));
+    const now = Date.now();
+    const sorted = Array.from(this.jobs.values()).sort((a, b) => {
+      const aRunning = a.status === 'running' ? 1 : 0;
+      const bRunning = b.status === 'running' ? 1 : 0;
+      if (aRunning !== bRunning) return bRunning - aRunning;
+      if (aRunning) return b.startedAtMs - a.startedAtMs;
+      return (b.finishedAtMs ?? b.startedAtMs) - (a.finishedAtMs ?? a.startedAtMs);
+    });
+    return sorted.map((job) => {
+      const progress = typeof job.run?.getProgress === 'function' ? job.run.getProgress() : null;
+      const eventsCount = Number.isFinite(progress?.events_count) ? progress.events_count : 0;
+      const lastActivityAt =
+        typeof progress?.last_activity_at === 'string' ? progress.last_activity_at : null;
+      let idleSec = null;
+      if (job.status === 'running') {
+        const parsedAct = lastActivityAt ? Date.parse(lastActivityAt) : Number.NaN;
+        const refMs = Number.isFinite(parsedAct) ? parsedAct : job.startedAtMs;
+        idleSec = Math.max(0, Math.floor((now - refMs) / 1000));
+      }
+      return {
+        job_id: job.job_id,
+        status: job.status,
+        ...(job.timedOut && job.status === 'running' ? { timed_out: true } : {}),
+        kind: job.spec.kind,
+        mode: job.spec.mode,
+        profile: job.spec.profile,
+        model: job.spec.model,
+        reasoning_effort: job.spec.reasoning_effort,
+        cwd: job.spec.cwd,
+        elapsed_sec: Number(
+          (((job.finishedAtMs ?? now) - job.startedAtMs) / 1000).toFixed(1)
+        ),
+        events_count: eventsCount,
+        last_activity_at: lastActivityAt,
+        ...(idleSec !== null ? { idle_sec: idleSec } : {}),
+      };
+    });
   }
 
   /** Cancels all active jobs and drains pending cancellations during server shutdown. */
   async shutdownAll() {
-    const graceMs = this.cancelGraceMs ?? (isTestMode(this.env) ? 500 : 5000);
+    const graceMs = this.cancelGraceMs ?? (isTestMode(this.env) ? 1500 : 5000);
     const active = Array.from(this.jobs.values()).filter((j) => j.status === 'running');
     for (const j of active) {
       j.shutdownRequested = true;
